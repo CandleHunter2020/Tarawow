@@ -22,6 +22,10 @@ else()
   message(STATUS "MSVC: Minimum version required is ${MSVC_EXPECTED_VERSION}, found ${CMAKE_CXX_COMPILER_VERSION} - ok!")
 endif()
 
+if(WITH_COVERAGE)
+  message(FATAL_ERROR "MSVC: WITH_COVERAGE is only supported with GCC and Clang")
+endif()
+
 # CMake sets warning flags by default, however we manage it manually
 # for different core and dependency targets
 string(REGEX REPLACE "/W[0-4] " "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -35,6 +39,11 @@ string(REGEX REPLACE "/W[0-4]$" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
 target_compile_options(acore-compile-option-interface
     INTERFACE
       /utf-8)
+
+target_compile_options(acore-compile-option-interface
+    INTERFACE
+      /Zc:preprocessor)
+message(STATUS "MSVC: Enabled standard conforming preprocessor")
 
 if(PLATFORM EQUAL 64)
   # This definition is necessary to work around a bug with Intellisense described
@@ -57,19 +66,6 @@ else()
     INTERFACE
       /arch:SSE2)
   message(STATUS "MSVC: Enabled SSE2 support")
-endif()
-
-# Set build-directive (used in core to tell which buildtype we used)
-# msbuild/devenv don't set CMAKE_MAKE_PROGRAM, you can choose build type from a dropdown after generating projects
-if("${CMAKE_MAKE_PROGRAM}" MATCHES "MSBuild")
-  target_compile_definitions(acore-compile-option-interface
-    INTERFACE
-      -D_BUILD_DIRECTIVE="$(ConfigurationName)")
-else()
-  # while all make-like generators do (nmake, ninja)
-  target_compile_definitions(acore-compile-option-interface
-    INTERFACE
-      -D_BUILD_DIRECTIVE="${CMAKE_BUILD_TYPE}")
 endif()
 
 # multithreaded compiling on VS

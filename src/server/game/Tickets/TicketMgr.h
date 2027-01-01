@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -19,7 +19,7 @@
 #define _TICKETMGR_H
 
 #include "CharacterCache.h"
-#include "ObjectMgr.h"
+#include "ObjectAccessor.h"
 #include <string>
 
 class ChatHandler;
@@ -69,12 +69,12 @@ enum GMTicketOpenedByGMStatus
 
 enum LagReportType
 {
-    LAG_REPORT_TYPE_LOOT                          = 1,
-    LAG_REPORT_TYPE_AUCTION_HOUSE                 = 2,
-    LAG_REPORT_TYPE_MAIL                          = 3,
-    LAG_REPORT_TYPE_CHAT                          = 4,
-    LAG_REPORT_TYPE_MOVEMENT                      = 5,
-    LAG_REPORT_TYPE_SPELL                         = 6
+    LAG_REPORT_TYPE_LOOT                          = 0,
+    LAG_REPORT_TYPE_AUCTION_HOUSE                 = 1,
+    LAG_REPORT_TYPE_MAIL                          = 2,
+    LAG_REPORT_TYPE_CHAT                          = 3,
+    LAG_REPORT_TYPE_MOVEMENT                      = 4,
+    LAG_REPORT_TYPE_SPELL                         = 5
 };
 
 enum TicketType
@@ -150,7 +150,7 @@ public:
 
     void TeleportTo(Player* player) const;
     std::string FormatMessageString(ChatHandler& handler, bool detailed = false) const;
-    std::string FormatMessageString(ChatHandler& handler, const char* szClosedName, const char* szAssignedToName, const char* szUnassignedName, const char* szDeletedName) const;
+    std::string FormatMessageString(ChatHandler& handler, char const* szClosedName, char const* szAssignedToName, char const* szUnassignedName, char const* szDeletedName) const;
 
     void SetChatLog(std::list<uint32> time, std::string const& log);
     std::string const& GetChatLog() const { return _chatLog; }
@@ -230,7 +230,7 @@ public:
     void SetStatus(bool status) { _status = status; }
 
     uint64 GetLastChange() const { return _lastChange; }
-    void UpdateLastChange();
+    void UpdateLastChange(GmTicket* ticket);
 
     uint32 GenerateTicketId() { return ++_lastTicketId; }
     uint32 GetOpenTicketCount() const { return _openTicketCount; }

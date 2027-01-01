@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -31,6 +31,7 @@ class AC_DATABASE_API TransactionBase
 {
     friend class TransactionTask;
     friend class MySQLConnection;
+    friend class ModuleDatabasePool;
 
     template <typename T>
     friend class DatabaseWorkerPool;
@@ -48,13 +49,21 @@ public:
     }
 
     [[nodiscard]] std::size_t GetSize() const { return m_queries.size(); }
+    [[nodiscard]] std::vector<SQLElementData> const& GetQueriesForTest() const { return m_queries; }
+
+    // Registers a thread-safe callback invoked only after the transaction commits.
+    // Callbacks run on the committing thread (a DB worker thread for async commits),
+    // so they must not capture raw gameplay object pointers.
+    void AddAfterCommit(std::function<void()> callback);
 
 protected:
     void AppendPreparedStatement(PreparedStatementBase* statement);
+    void NotifyCommitted();
     void Cleanup();
     std::vector<SQLElementData> m_queries;
 
 private:
+    std::vector<std::function<void()>> _afterCommitCallbacks;
     bool _cleanedUp{false};
 };
 
@@ -83,9 +92,13 @@ public:
     TransactionTask(std::shared_ptr<TransactionBase> trans) : m_trans(std::move(trans)) { }
     ~TransactionTask() override = default;
 
+    [[nodiscard]] TransactionBase const* GetTransactionForTest() const { return m_trans.get(); }
+
 protected:
     bool Execute() override;
-    int TryExecute();
+    bool ExecuteWithDeadlockRetry();
+    virtual int TryExecute();
+    void NotifyCommitted();
     void CleanupOnFailure();
 
     std::shared_ptr<TransactionBase> m_trans;

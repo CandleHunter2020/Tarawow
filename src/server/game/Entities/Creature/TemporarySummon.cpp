@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -23,9 +23,10 @@
 #include "Pet.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include "TotemPackets.h"
 
-TempSummon::TempSummon(SummonPropertiesEntry const* properties, ObjectGuid owner, bool isWorldObject) :
-    Creature(isWorldObject), m_Properties(properties), m_type(TEMPSUMMON_MANUAL_DESPAWN),
+TempSummon::TempSummon(SummonPropertiesEntry const* properties, ObjectGuid owner) :
+    Creature(), m_Properties(properties), m_type(TEMPSUMMON_MANUAL_DESPAWN),
     m_timer(0), m_lifetime(0), _visibleBySummonerOnly(false)
 {
     if (owner)
@@ -204,7 +205,7 @@ void TempSummon::InitStats(uint32 duration)
     Unit* owner = GetSummonerUnit();
     if (owner)
         if (Player* player = owner->ToPlayer())
-            sScriptMgr->OnBeforeTempSummonInitStats(player, this, duration);
+            sScriptMgr->OnPlayerBeforeTempSummonInitStats(player, this, duration);
 
     m_timer = duration;
     m_lifetime = duration;
@@ -233,6 +234,10 @@ void TempSummon::InitStats(uint32 duration)
     {
         if (uint32 slot = m_Properties->Slot)
         {
+            // a totem reports itself, with the duration it really uses
+            if (owner->IsPlayer() && slot >= SUMMON_SLOT_TOTEM_FIRE && slot < MAX_TOTEM_SLOT && !IsTotem())
+                SendTotemCreated(owner->ToPlayer(), duration);
+
             if (owner->m_SummonSlot[slot] && owner->m_SummonSlot[slot] != GetGUID())
             {
                 Creature* oldSummon = GetMap()->GetCreature(owner->m_SummonSlot[slot]);
@@ -245,8 +250,25 @@ void TempSummon::InitStats(uint32 duration)
 
     if (m_Properties->Faction)
         SetFaction(m_Properties->Faction);
+    else if (m_Properties->Flags & SUMMON_PROP_FLAG_USE_SUMMONER_FACTION)
+    {
+        if (owner)
+            SetFaction(owner->GetFaction());
+    }
     else if (IsVehicle() && owner) // properties should be vehicle
         SetFaction(owner->GetFaction());
+}
+
+// The client shows every summon in a totem slot on its totem frame, such as a death knight's ghoul. It needs the packet
+// before the summon is added to the world and before the old summon of the slot is removed.
+void TempSummon::SendTotemCreated(Player* owner, uint32 duration) const
+{
+    WorldPackets::Totem::TotemCreated data;
+    data.Totem = GetGUID();
+    data.Slot = m_Properties->Slot - SUMMON_SLOT_TOTEM_FIRE;
+    data.Duration = duration;
+    data.SpellID = GetUInt32Value(UNIT_CREATED_BY_SPELL);
+    owner->SendDirectMessage(data.Write());
 }
 
 void TempSummon::InitSummon()
@@ -274,18 +296,22 @@ void TempSummon::InitSummon()
     }
 }
 
+void TempSummon::UpdateObjectVisibilityOnCreate()
+{
+    WorldObject::UpdateObjectVisibility(true);
+}
+
 void TempSummon::SetTempSummonType(TempSummonType type)
 {
     m_type = type;
 }
 
-void TempSummon::UnSummon(uint32 msTime)
+void TempSummon::UnSummon(Milliseconds msTime)
 {
-    if (msTime)
+    if (msTime > 0ms)
     {
         ForcedUnsummonDelayEvent* pEvent = new ForcedUnsummonDelayEvent(*this);
-
-        m_Events.AddEvent(pEvent, m_Events.CalculateTime(msTime));
+        m_Events.AddEventAtOffset(pEvent, msTime);
         return;
     }
 
@@ -305,13 +331,9 @@ void TempSummon::UnSummon(uint32 msTime)
     if (WorldObject* owner = GetSummoner())
     {
         if (owner->IsCreature() && owner->ToCreature()->IsAIEnabled)
-        {
             owner->ToCreature()->AI()->SummonedCreatureDespawn(this);
-        }
         else if (owner->IsGameObject() && owner->ToGameObject()->AI())
-        {
             owner->ToGameObject()->AI()->SummonedCreatureDespawn(this);
-        }
     }
 
     AddObjectToRemoveList();
@@ -349,7 +371,7 @@ std::string TempSummon::GetDebugInfo() const
     return sstr.str();
 }
 
-Minion::Minion(SummonPropertiesEntry const* properties, ObjectGuid owner, bool isWorldObject) : TempSummon(properties, owner, isWorldObject)
+Minion::Minion(SummonPropertiesEntry const* properties, ObjectGuid owner) : TempSummon(properties, owner)
     , m_owner(owner)
 {
     ASSERT(m_owner);
@@ -377,7 +399,12 @@ void Minion::RemoveFromWorld()
         return;
 
     if (Unit* owner = GetOwner())
+    {
+        // the autocast state the player chose has to outlive the summon, so record it while it still exists
+        SavePetAutocast(owner->ToPlayer(), this);
+
         owner->SetMinion(this, false);
+    }
 
     TempSummon::RemoveFromWorld();
 }
@@ -397,14 +424,29 @@ void Minion::setDeathState(DeathState s, bool despawn)
     Creature::setDeathState(s, despawn);
     if (s == DeathState::JustDied && IsGuardianPet())
         if (Unit* owner = GetOwner())
-            if (owner->IsPlayer() && owner->GetMinionGUID() == GetGUID())
-                for (Unit::ControlSet::const_iterator itr = owner->m_Controlled.begin(); itr != owner->m_Controlled.end(); ++itr)
-                    if ((*itr)->IsAlive() && (*itr)->GetEntry() == GetEntry())
+            if (Player* player = owner->ToPlayer())
+            {
+                if (player->GetMinionGUID() == GetGUID())
+                {
+                    for (Unit* controlled : player->m_Controlled)
                     {
-                        owner->SetMinionGUID((*itr)->GetGUID());
-                        owner->SetPetGUID((*itr)->GetGUID());
-                        owner->ToPlayer()->CharmSpellInitialize();
+                        if (controlled->IsAlive() && controlled->GetEntry() == GetEntry())
+                        {
+                            player->SetMinionGUID(controlled->GetGUID());
+                            player->SetPetGUID(controlled->GetGUID());
+                            if (!player->GetCharmGUID())
+                                player->CharmSpellInitialize();
+
+                            break;
+                        }
                     }
+                }
+                else if (!player->GetCharmGUID() && HasUnitTypeMask(UNIT_MASK_CONTROLLABLE_GUARDIAN))
+                {
+                    if (Unit* first = player->GetFirstControlled(); first && first->GetEntry() == GetEntry())
+                        player->SendPetGUIDs();
+                }
+            }
 }
 
 std::string Minion::GetDebugInfo() const
@@ -416,12 +458,12 @@ std::string Minion::GetDebugInfo() const
     return sstr.str();
 }
 
-Guardian::Guardian(SummonPropertiesEntry const* properties, ObjectGuid owner, bool isWorldObject) : Minion(properties, owner, isWorldObject)
+Guardian::Guardian(SummonPropertiesEntry const* properties, ObjectGuid owner) : Minion(properties, owner)
 {
     m_unitTypeMask |= UNIT_MASK_GUARDIAN;
     if (properties && (properties->Type == SUMMON_TYPE_PET || properties->Category == SUMMON_CATEGORY_PET))
     {
-        m_unitTypeMask |= UNIT_MASK_CONTROLABLE_GUARDIAN;
+        m_unitTypeMask |= UNIT_MASK_CONTROLLABLE_GUARDIAN;
         InitCharmInfo();
     }
 }
@@ -434,8 +476,11 @@ void Guardian::InitStats(uint32 duration)
     {
         InitStatsForLevel(m_owner->GetLevel());
 
-        if (m_owner->IsPlayer() && HasUnitTypeMask(UNIT_MASK_CONTROLABLE_GUARDIAN))
+        if (m_owner->IsPlayer() && HasUnitTypeMask(UNIT_MASK_CONTROLLABLE_GUARDIAN))
+        {
             m_charmInfo->InitCharmCreateSpells();
+            ApplySavedPetAutocast(m_owner->ToPlayer(), this);
+        }
     }
 
     SetReactState(REACT_AGGRESSIVE);
@@ -445,11 +490,15 @@ void Guardian::InitSummon()
 {
     TempSummon::InitSummon();
 
-    if (Unit* m_owner = GetOwner())
+    if (Unit* owner = GetOwner())
     {
-        if (m_owner->IsPlayer() && m_owner->GetMinionGUID() == GetGUID() && !m_owner->GetCharmGUID())
+        if (Player* player = owner->ToPlayer(); player && !player->GetCharmGUID())
         {
-            m_owner->ToPlayer()->CharmSpellInitialize();
+            if (player->GetMinionGUID() == GetGUID())
+                player->CharmSpellInitialize();
+            else if (HasUnitTypeMask(UNIT_MASK_CONTROLLABLE_GUARDIAN))
+                if (Unit* first = player->GetFirstControlled(); first && first->GetEntry() == GetEntry())
+                    player->SendPetGUIDs();
         }
     }
 }
@@ -461,7 +510,7 @@ std::string Guardian::GetDebugInfo() const
     return sstr.str();
 }
 
-Puppet::Puppet(SummonPropertiesEntry const* properties, ObjectGuid owner) : Minion(properties, owner, false), m_owner(owner) //maybe true?
+Puppet::Puppet(SummonPropertiesEntry const* properties, ObjectGuid owner) : Minion(properties, owner), m_owner(owner)
 {
     ASSERT(owner.IsPlayer());
     m_unitTypeMask |= UNIT_MASK_PUPPET;

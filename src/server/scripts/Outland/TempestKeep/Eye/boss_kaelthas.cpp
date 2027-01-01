@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -17,7 +17,9 @@
 
 #include "CreatureScript.h"
 #include "GridNotifiers.h"
+#include "PassiveAI.h"
 #include "ScriptedCreature.h"
+#include "SpellAuraEffects.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "WorldPacket.h"
@@ -43,14 +45,8 @@ enum KTYells
     SAY_PYROBLAST                       = 14,
 
     // Advisors
-    SAY_THALADRED_AGGRO                 = 0,
-    SAY_SANGUINAR_AGGRO                 = 0,
-    SAY_CAPERNIAN_AGGRO                 = 0,
-    SAY_TELONICUS_AGGRO                 = 0,
-    SAY_THALADRED_DEATH                 = 1,
-    SAY_SANGUINAR_DEATH                 = 1,
-    SAY_CAPERNIAN_DEATH                 = 1,
-    SAY_TELONICUS_DEATH                 = 1,
+    SAY_ADVISOR_AGGRO                   = 0,
+    SAY_ADVISOR_DEATH                   = 1,
     EMOTE_THALADRED_FIXATE              = 2
 };
 
@@ -109,8 +105,14 @@ enum KTSpells
     SPELL_GRAVITY_LAPSE                 = 35941,
     SPELL_GRAVITY_LAPSE_TELEPORT1       = 35966,
     SPELL_GRAVITY_LAPSE_KNOCKBACK       = 34480,
+    SPELL_GRAVITY_LAPSE_KNOCKUP         = 35938,
     SPELL_GRAVITY_LAPSE_AURA            = 39432,
     SPELL_SUMMON_NETHER_VAPOR           = 35865,
+    SPELL_SUMMON_NETHER_VAPOR_FRONT     = 35861,
+    SPELL_SUMMON_NETHER_VAPOR_LEFT      = 35862,
+    SPELL_SUMMON_NETHER_VAPOR_RIGHT     = 35863,
+    SPELL_SUMMON_NETHER_VAPOR_BACK      = 35864,
+    SPELL_NETHER_VAPOR_TARGET_PLAYER    = 35880,
     SPELL_NETHER_BEAM                   = 35869,
     SPELL_NETHER_BEAM_DAMAGE            = 35873,
 
@@ -120,6 +122,7 @@ enum KTSpells
     // Advisors
     // Universal
     SPELL_KAEL_PHASE_TWO                = 36709,
+    SPELL_PERMANENT_FEIGN_DEATH         = 29266,            // placed upon advisors on fake death
 
     // Sanguinar
     SPELL_BELLOWING_ROAR                = 44863,
@@ -156,6 +159,7 @@ enum KTMisc
     POINT_START_LAST_PHASE              = 3,
 
     DATA_RESURRECT_CAST                 = 1,
+    DATA_NETHER_VAPOR_TARGET            = 2,
 
     NPC_WORLD_TRIGGER                   = 19871,
     NPC_NETHER_VAPOR                    = 21002,
@@ -166,11 +170,10 @@ enum KTMisc
 enum KTPreFightEvents
 {
     EVENT_PREFIGHT_PHASE1_01              = 1,
-    EVENT_PREFIGHT_PHASE1_02              = 2,
-    EVENT_PREFIGHT_PHASE5_01              = 3,
-    EVENT_PREFIGHT_PHASE5_02              = 4,
-    EVENT_PREFIGHT_PHASE6_02              = 5,
-    EVENT_PREFIGHT_PHASE6_03              = 6,
+    EVENT_PREFIGHT_PHASE5_01              = 2,
+    EVENT_PREFIGHT_PHASE5_02              = 3,
+    EVENT_PREFIGHT_PHASE6_02              = 4,
+    EVENT_PREFIGHT_PHASE6_03              = 5,
 };
 
 enum KTTransitionScene
@@ -197,11 +200,12 @@ enum KTTransitionScene
 
 enum KTActions
 {
-    ACTION_START_SANGUINAR              = 0,
-    ACTION_START_CAPERNIAN              = 1,
-    ACTION_START_TELONICUS              = 2,
-    ACTION_START_WEAPONS                = 3,
-    ACTION_PROGRESS_PHASE_CHECK         = 4
+    ACTION_START_THALADRED              = 0,
+    ACTION_START_SANGUINAR              = 1,
+    ACTION_START_CAPERNIAN              = 2,
+    ACTION_START_TELONICUS              = 3,
+    ACTION_START_WEAPONS                = 4,
+    ACTION_PROGRESS_PHASE_CHECK         = 5
 };
 
 enum KTSpellGroups
@@ -222,6 +226,14 @@ const Position triggersPos[6] =
     {843.35f, 6.35f, 67.14f, 0.0f}
 };
 
+std::array<uint32, 4> const netherVaporSummonSpells =
+{
+    SPELL_SUMMON_NETHER_VAPOR_FRONT,
+    SPELL_SUMMON_NETHER_VAPOR_LEFT,
+    SPELL_SUMMON_NETHER_VAPOR_RIGHT,
+    SPELL_SUMMON_NETHER_VAPOR_BACK
+};
+
 struct boss_kaelthas : public BossAI
 {
     boss_kaelthas(Creature* creature) : BossAI(creature, DATA_KAELTHAS) { }
@@ -234,28 +246,7 @@ struct boss_kaelthas : public BossAI
             {
                 advisor->Respawn(true);
                 advisor->StopMovingOnCurrentPos();
-                advisor->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
-                advisor->SetReactState(REACT_PASSIVE);
-                summons.Summon(advisor);
             }
-        }
-    }
-
-    void SetData(uint32 type, uint32 data) override
-    {
-        if (type == DATA_RESURRECT_CAST && data == DATA_RESURRECT_CAST)
-        {
-            summons.DoForAllSummons([&](WorldObject* summon){
-                if (Creature* summonedCreature = summon->ToCreature())
-                {
-                    if (summonedCreature->GetEntry() >= NPC_LORD_SANGUINAR && summonedCreature->GetEntry() <= NPC_THALADRED)
-                    {
-                        summonedCreature->SetReactState(REACT_PASSIVE);
-                        summonedCreature->setDeathState(DeathState::JustRespawned);
-                        summonedCreature->SetUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
-                    }
-                }
-            });
         }
     }
 
@@ -280,6 +271,7 @@ struct boss_kaelthas : public BossAI
 
         _phase = PHASE_NONE;
         _transitionSceneReached = false;
+        _advisorsAlive = 4;
 
         me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_HOVER, true); // hover effect 36550 - Floating Drowned
         me->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
@@ -291,7 +283,7 @@ struct boss_kaelthas : public BossAI
 
     void AttackStart(Unit* who) override
     {
-        if (_phase == PHASE_FINAL /* check is scheduled&& events.GetNextEventTime(EVENT_GRAVITY_LAPSE_END) == 0*/)
+        if (_phase == PHASE_FINAL /* check is scheduled&& !events.HasTimeUntilEvent(EVENT_GRAVITY_LAPSE_END)*/)
             BossAI::AttackStart(who);
     }
 
@@ -304,21 +296,10 @@ struct boss_kaelthas : public BossAI
             me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_DISABLE_MOVE);
             Talk(SAY_INTRO);
             DoCastAOE(SPELL_REMOVE_ENCHANTED_WEAPONS, true);
-            ScheduleUniqueTimedEvent(23s, [&]
+            ScheduleUniqueTimedEvent(21s, [&]
             {
-                Talk(SAY_INTRO_THALADRED);
+                IntroduceNewAdvisor(SAY_INTRO_THALADRED, ACTION_START_THALADRED);
             }, EVENT_PREFIGHT_PHASE1_01);
-            ScheduleUniqueTimedEvent(30s, [&]
-            {
-                if (Creature* thaladred = summons.GetCreatureWithEntry(NPC_THALADRED))
-                {
-                    thaladred->SetReactState(REACT_AGGRESSIVE);
-                    thaladred->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
-                    if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
-                        thaladred->AI()->AttackStart(target);
-                    thaladred->SetInCombatWithZone();
-                }
-            }, EVENT_PREFIGHT_PHASE1_02);
         }
     }
 
@@ -332,75 +313,41 @@ struct boss_kaelthas : public BossAI
     {
         summons.Summon(summon);
         if (summon->GetEntry() == NPC_NETHER_VAPOR)
-            summon->GetMotionMaster()->MoveRandom(20.0f);
+            summon->DespawnOrUnsummon(30s);
+
         if (summon->GetEntry() >= NPC_NETHERSTRAND_LONGBOW && summon->GetEntry() <= NPC_STAFF_OF_DISINTEGRATION)
             summon->SetReactState(REACT_PASSIVE);
     }
 
-    void DoAction(int32 action) override
+    void SpellHit(Unit* caster, SpellInfo const* spell) override
     {
-        switch (action)
+        if (_phase == PHASE_SINGLE_ADVISOR && spell->Id == SPELL_KAEL_PHASE_TWO)
         {
-            case ACTION_START_SANGUINAR:
-                IntroduceNewAdvisor(SAY_INTRO_SANGUINAR, ACTION_START_SANGUINAR);
-                break;
-            case ACTION_START_CAPERNIAN:
-                IntroduceNewAdvisor(SAY_INTRO_CAPERNIAN, ACTION_START_CAPERNIAN);
-                break;
-            case ACTION_START_TELONICUS:
-                IntroduceNewAdvisor(SAY_INTRO_TELONICUS, ACTION_START_TELONICUS);
-                break;
-            case ACTION_START_WEAPONS:
-                ScheduleUniqueTimedEvent(3s, [&]{
-                    Talk(SAY_PHASE2_WEAPON);
-                    DoCastSelf(SPELL_SUMMON_WEAPONS);
-                    _phase = PHASE_WEAPONS;
-                }, EVENT_PREFIGHT_PHASE5_01);
-                ScheduleUniqueTimedEvent(9s, [&]{
-                    summons.DoForAllSummons([&](WorldObject* summon)
-                    {
-                        if (Creature* summonedCreature = summon->ToCreature())
-                        {
-                            if (!summonedCreature->GetSpawnId())
-                            {
-                                summonedCreature->SetReactState(REACT_AGGRESSIVE);
-                                summonedCreature->SetInCombatWithZone();
-                                if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
-                                {
-                                    summonedCreature->AI()->AttackStart(target);
-                                }
-                            }
-                        }
-                    });
-                    scheduler.Schedule(90s, GROUP_PROGRESS_PHASE, [this](TaskContext)
-                    {
-                        PhaseAllAdvisorsExecute();
-                    });
-                }, EVENT_PREFIGHT_PHASE5_02);
-                break;
-            case ACTION_PROGRESS_PHASE_CHECK:
-                if (_phase == PHASE_ALL_ADVISORS)
-                {
-                    bool advisorAlive = false;
-                    summons.DoForAllSummons([&advisorAlive](WorldObject* summon)
-                    {
-                        if (Creature* summonedCreature = summon->ToCreature())
-                        {
-                            if (summonedCreature->IsAlive())
-                            {
-                                if (summonedCreature->GetEntry() >= NPC_LORD_SANGUINAR && summonedCreature->GetEntry() <= NPC_THALADRED)
-                                {
-                                    advisorAlive = true;
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                    if (!advisorAlive)
-                        PhaseKaelExecute();
-                }
-            default:
-                break;
+            switch (caster->GetEntry())
+            {
+                case NPC_THALADRED:
+                    IntroduceNewAdvisor(SAY_INTRO_SANGUINAR, ACTION_START_SANGUINAR);
+                    break;
+                case NPC_LORD_SANGUINAR:
+                    IntroduceNewAdvisor(SAY_INTRO_CAPERNIAN, ACTION_START_CAPERNIAN);
+                    break;
+                case NPC_CAPERNIAN:
+                    IntroduceNewAdvisor(SAY_INTRO_TELONICUS, ACTION_START_TELONICUS);
+                    break;
+                case NPC_TELONICUS:
+                    PhaseEnchantedWeaponsExecute();
+                    break;
+                default:
+                    break;
+            }
+        }
+        else if (_phase == PHASE_ALL_ADVISORS && spell->Id == SPELL_KAEL_PHASE_TWO)
+        {
+            --_advisorsAlive;
+            if (_advisorsAlive == 0)
+            {
+                PhaseKaelExecute();
+            }
         }
     }
 
@@ -415,7 +362,7 @@ struct boss_kaelthas : public BossAI
         }
         else if (point == POINT_AIR)
         {
-            me->SetDisableGravity(true, false, false); // updating AnimationTier will break drowning animation later
+            me->SetDisableGravity(true); // updating AnimationTier will break drowning animation later
         }
         else if (point == POINT_START_LAST_PHASE)
         {
@@ -432,11 +379,11 @@ struct boss_kaelthas : public BossAI
             {
                 DoCastVictim(SPELL_FIREBALL);
             }, 2400ms, 7500ms);
-            ScheduleTimedEvent(10000ms, [&]
+            ScheduleTimedEvent(10s, [&]
             {
                 DoCastRandomTarget(SPELL_FLAME_STRIKE, 0, 100.0f);
             }, 30250ms, 50650ms);
-            ScheduleTimedEvent(50000ms, [&]
+            ScheduleTimedEvent(50s, [&]
             {
                 Talk(SAY_SUMMON_PHOENIX);
                 DoCastSelf(SPELL_PHOENIX);
@@ -446,11 +393,13 @@ struct boss_kaelthas : public BossAI
                 scheduler.DelayAll(30s);
                 me->setAttackTimer(BASE_ATTACK, 30000);
                 DoCastSelf(SPELL_GRAVITY_LAPSE);
-                DoCastSelf(SPELL_SUMMON_NETHER_VAPOR);
-                scheduler.Schedule(4s, GROUP_NETHER_BEAM, [this](TaskContext context)
+                scheduler.Schedule(4850ms, [this](TaskContext)
+                {
+                    DoCastSelf(SPELL_SUMMON_NETHER_VAPOR);
+                }).Schedule(8500ms, GROUP_NETHER_BEAM, [this](TaskContext context)
                 {
                     DoCastSelf(SPELL_NETHER_BEAM);
-                    context.Repeat(4s);
+                    context.Repeat(3600ms);
                 }).Schedule(0s, GROUP_SHOCK_BARRIER, [this](TaskContext context)
                 {
                     DoCastSelf(SPELL_SHOCK_BARRIER);
@@ -460,7 +409,6 @@ struct boss_kaelthas : public BossAI
                     scheduler.CancelGroup(GROUP_SHOCK_BARRIER);
                 }).Schedule(32s, [this](TaskContext)
                 {
-                    summons.DespawnEntry(NPC_NETHER_VAPOR);
                     scheduler.CancelGroup(GROUP_NETHER_BEAM);
 
                     if (Unit* victim = me->GetVictim())
@@ -497,7 +445,7 @@ struct boss_kaelthas : public BossAI
             DoCastSelf(SPELL_KAEL_EXPLODES1, true);
             DoCastSelf(SPELL_KAEL_GAINING_POWER);
         }, EVENT_SCENE_2);
-        ScheduleUniqueTimedEvent(4000ms, [&]
+        ScheduleUniqueTimedEvent(4s, [&]
         {
             me->SetTarget();
             for (uint8 i = 0; i < 2; ++i)
@@ -508,7 +456,7 @@ struct boss_kaelthas : public BossAI
             me->GetMotionMaster()->MoveTakeoff(POINT_AIR, me->GetPositionX(), me->GetPositionY(), 75.0f, 2.99, true); // AnimType Movement::ToFly does not exist for Kael
             DoCastSelf(SPELL_GROW, true);
         }, EVENT_SCENE_3);
-        ScheduleUniqueTimedEvent(7000ms, [&]
+        ScheduleUniqueTimedEvent(7s, [&]
         {
             me->SetTarget();
             DoCastSelf(SPELL_GROW, true);
@@ -518,7 +466,7 @@ struct boss_kaelthas : public BossAI
                 if (Creature* trigger = me->SummonCreature(WORLD_TRIGGER, triggersPos[i + 2], TEMPSUMMON_TIMED_DESPAWN, 60000))
                     trigger->CastSpell(me, SPELL_NETHERBEAM1 + i, false);
         }, EVENT_SCENE_4);
-        ScheduleUniqueTimedEvent(10000ms, [&]
+        ScheduleUniqueTimedEvent(10s, [&]
         {
             me->SetTarget();
             DoCastSelf(SPELL_GROW, true);
@@ -528,7 +476,7 @@ struct boss_kaelthas : public BossAI
                 if (Creature* trigger = me->SummonCreature(WORLD_TRIGGER, triggersPos[i + 4], TEMPSUMMON_TIMED_DESPAWN, 60000))
                     trigger->CastSpell(me, SPELL_NETHERBEAM1 + i, false);
         }, EVENT_SCENE_5);
-        ScheduleUniqueTimedEvent(14000ms, [&]
+        ScheduleUniqueTimedEvent(14s, [&]
         {
             DoCastSelf(SPELL_GROW, true);
             DoCastSelf(SPELL_KAEL_EXPLODES4, true);
@@ -538,7 +486,7 @@ struct boss_kaelthas : public BossAI
         {
             SetRoomState(GO_STATE_ACTIVE);
         }, EVENT_SCENE_7);
-        ScheduleUniqueTimedEvent(19000ms, [&]
+        ScheduleUniqueTimedEvent(19s, [&]
         {
             summons.DespawnEntry(WORLD_TRIGGER);
             me->RemoveAurasDueToSpell(SPELL_NETHERBEAM_AURA1);
@@ -546,7 +494,7 @@ struct boss_kaelthas : public BossAI
             me->RemoveAurasDueToSpell(SPELL_NETHERBEAM_AURA3);
             DoCastSelf(SPELL_KAEL_EXPLODES5, true);
         }, EVENT_SCENE_8);
-        ScheduleUniqueTimedEvent(22000ms, [&]
+        ScheduleUniqueTimedEvent(22s, [&]
         {
             DoCastSelf(SPELL_DARK_BANISH_STATE, true);
             DoCastSelf(SPELL_ARCANE_EXPLOSION_VISUAL, true);
@@ -596,14 +544,14 @@ struct boss_kaelthas : public BossAI
             me->CastStop();
             DoCastSelf(SPELL_KAEL_FULL_POWER);
         }, EVENT_SCENE_16);
-        ScheduleUniqueTimedEvent(32000ms, [&]
+        ScheduleUniqueTimedEvent(32s, [&]
         {
             DoCastSelf(SPELL_KAEL_PHASE_TWO, true);
             DoCastSelf(SPELL_PURE_NETHER_BEAM4, true);
             DoCastSelf(SPELL_PURE_NETHER_BEAM5, true);
             DoCastSelf(SPELL_PURE_NETHER_BEAM6, true);
         }, EVENT_SCENE_17);
-        ScheduleUniqueTimedEvent(36000ms, [&]
+        ScheduleUniqueTimedEvent(36s, [&]
         {
             summons.DespawnEntry(WORLD_TRIGGER);
             me->CastStop();
@@ -618,7 +566,7 @@ struct boss_kaelthas : public BossAI
     void IntroduceNewAdvisor(KTYells talkIntroduction, KTActions kaelAction)
     {
         std::chrono::milliseconds attackStartTimer = 0ms;
-        EyeNPCs advisorNPCId = NPC_THALADRED;
+        uint32 dataIdx = DATA_THALADRED;
         scheduler.Schedule(2s, [this, talkIntroduction](TaskContext)
         {
             Talk(talkIntroduction);
@@ -626,32 +574,67 @@ struct boss_kaelthas : public BossAI
         //switch because talk times are different
         switch (kaelAction)
         {
+            case ACTION_START_THALADRED:
+                attackStartTimer = 7s;
+                dataIdx = DATA_THALADRED;
+                break;
             case ACTION_START_SANGUINAR:
                 attackStartTimer = 14500ms;
-                advisorNPCId = NPC_LORD_SANGUINAR;
+                dataIdx = DATA_LORD_SANGUINAR;
                 break;
             case ACTION_START_CAPERNIAN:
-                attackStartTimer = 9000ms;
-                advisorNPCId = NPC_CAPERNIAN;
+                attackStartTimer = 9s;
+                dataIdx = DATA_CAPERNIAN;
                 break;
             case ACTION_START_TELONICUS:
                 attackStartTimer = 10400ms;
-                advisorNPCId = NPC_TELONICUS;
+                dataIdx = DATA_TELONICUS;
                 break;
             default:
                 break;
         }
-        scheduler.Schedule(attackStartTimer, [this, advisorNPCId](TaskContext)
+        scheduler.Schedule(attackStartTimer, [this, dataIdx](TaskContext)
         {
-            if (Creature* advisor = summons.GetCreatureWithEntry(advisorNPCId))
+            if (Creature* advisor = instance->GetCreature(dataIdx))
             {
                 advisor->SetReactState(REACT_AGGRESSIVE);
                 advisor->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
                 if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
                     advisor->AI()->AttackStart(target);
                 advisor->SetInCombatWithZone();
+                advisor->AI()->Talk(SAY_ADVISOR_AGGRO);
             }
         });
+    }
+
+    void PhaseEnchantedWeaponsExecute()
+    {
+        ScheduleUniqueTimedEvent(3s, [&]{
+            Talk(SAY_PHASE2_WEAPON);
+            DoCastSelf(SPELL_SUMMON_WEAPONS);
+            _phase = PHASE_WEAPONS;
+            scheduler.Schedule(95s, GROUP_PROGRESS_PHASE, [this](TaskContext)
+            {
+                PhaseAllAdvisorsExecute();
+            });
+        }, EVENT_PREFIGHT_PHASE5_01);
+        ScheduleUniqueTimedEvent(9s, [&]{
+            summons.DoForAllSummons([&](WorldObject* summon)
+            {
+                if (Creature* summonedCreature = summon->ToCreature())
+                {
+                    if (!summonedCreature->GetSpawnId())
+                    {
+                        summonedCreature->SetReactState(REACT_AGGRESSIVE);
+                        summonedCreature->SetInCombatWithZone();
+                        if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
+                        {
+                            summonedCreature->AI()->AttackStart(target);
+                        }
+                    }
+                }
+            });
+        }, EVENT_PREFIGHT_PHASE5_02);
     }
 
     void PhaseAllAdvisorsExecute()
@@ -661,30 +644,12 @@ struct boss_kaelthas : public BossAI
         Talk(SAY_PHASE3_ADVANCE);
         ScheduleUniqueTimedEvent(6s, [&]{
             DoCastSelf(SPELL_RESURRECTION);
-        }, EVENT_PREFIGHT_PHASE6_02);
-        ScheduleUniqueTimedEvent(12s, [&]{
             _phase = PHASE_ALL_ADVISORS;
-            summons.DoForAllSummons([&](WorldObject* summon)
-            {
-                if (Creature* summonedCreature = summon->ToCreature())
-                {
-                    if (summonedCreature->GetSpawnId())
-                    {
-                        summonedCreature->SetReactState(REACT_AGGRESSIVE);
-                        summonedCreature->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
-                        summonedCreature->SetInCombatWithZone();
-                        if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
-                        {
-                            summonedCreature->AI()->AttackStart(target);
-                        }
-                    }
-                }
-            });
-            scheduler.Schedule(3min, GROUP_PROGRESS_PHASE, [this](TaskContext)
-            {
-                PhaseKaelExecute();
-            });
-        }, EVENT_PREFIGHT_PHASE6_03);
+        }, EVENT_PREFIGHT_PHASE6_02);
+        scheduler.Schedule(192s, GROUP_PROGRESS_PHASE, [this](TaskContext)
+        {
+            PhaseKaelExecute();
+        });
     }
 
     void PhaseKaelExecute()
@@ -706,18 +671,18 @@ struct boss_kaelthas : public BossAI
                 me->AttackStop();
                 me->CastStop();
                 me->SetReactState(REACT_PASSIVE);
-                me->GetMotionMaster()->MovePoint(POINT_MIDDLE, me->GetHomePosition(), true, true);
+                me->GetMotionMaster()->MovePoint(POINT_MIDDLE, me->GetHomePosition(), FORCED_MOVEMENT_NONE, 0.f, true, true);
             }
         });
-        ScheduleTimedEvent(1000ms, [&]
+        ScheduleTimedEvent(1s, [&]
         {
             DoCastVictim(SPELL_FIREBALL);
         }, 2400ms, 7500ms);
-        ScheduleTimedEvent(15000ms, [&]
+        ScheduleTimedEvent(15s, [&]
         {
             DoCastRandomTarget(SPELL_FLAME_STRIKE, 0, 100.0f);
         }, 30250ms, 50650ms);
-        ScheduleTimedEvent(50000ms, [&]
+        ScheduleTimedEvent(50s, [&]
         {
             Talk(SAY_SUMMON_PHOENIX);
             DoCastSelf(SPELL_PHOENIX);
@@ -762,6 +727,13 @@ struct boss_kaelthas : public BossAI
     {
         return me->GetHomePosition().GetExactDist2d(me) > 165.0f || !SelectTargetFromPlayerList(165.0f);
     }
+
+    void EnterEvadeMode(EvadeReason why) override
+    {
+        DoCastAOE(SPELL_REMOVE_ENCHANTED_WEAPONS, true);
+        BossAI::EnterEvadeMode(why);
+    }
+
     void JustDied(Unit* killer) override
     {
         BossAI::JustDied(killer);
@@ -769,58 +741,92 @@ struct boss_kaelthas : public BossAI
     }
 private:
     uint32 _phase;
+    uint8 _advisorsAlive;
     bool _transitionSceneReached = false;
 };
-struct npc_lord_sanguinar : public ScriptedAI
+
+struct advisor_baseAI : public ScriptedAI
+
 {
-    npc_lord_sanguinar(Creature* creature) : ScriptedAI(creature) {
-        _instance = creature->GetInstanceScript();
-        scheduler.SetValidator([this]
-        {
-            return !me->HasUnitState(UNIT_STATE_CASTING);
-        });
-    }
+    advisor_baseAI(Creature* creature) : ScriptedAI(creature) {    }
+
+    virtual void ScheduleEvents() {}
 
     void Reset() override
     {
+        _preventDeath = true;
+        _feigning = false;
+        me->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
         scheduler.CancelAll();
-        _hasDied = false;
+    }
+
+    void JustRespawned() override
+    {
+        ScriptedAI::JustRespawned();
+        me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
         me->SetReactState(REACT_PASSIVE);
     }
 
-    void JustEngagedWith(Unit* /*who*/) override
+    void JustEngagedWith(Unit* /*who*/) override { ScheduleEvents(); }
+
+    void DamageTaken(Unit* /*attacker*/, uint32& damage, DamageEffectType /*damageEffectType*/, SpellSchoolMask /*spellSchoolMask*/) override
     {
-        if (!_hasDied)
+        if (!_preventDeath)
+            return;
+        if (damage >= me->GetHealth())
         {
-            Talk(SAY_SANGUINAR_AGGRO);
+            damage = me->GetHealth() - 1; // prevent death
+            if (_feigning)
+                return;
+            scheduler.CancelAll();
+            me->AttackStop();
+            me->SetUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+            DoCastAOE(SPELL_KAEL_PHASE_TWO, true);
+            DoCastSelf(SPELL_PERMANENT_FEIGN_DEATH, true);
+            _feigning = true;
         }
-        ScheduleTimedEvent(0s, 2s, [&]{
-            DoCastSelf(SPELL_BELLOWING_ROAR);
-        }, 30s, 40s);
+     }
+
+    void SpellHit(Unit* caster, SpellInfo const* spell) override
+    {
+        if (spell->Id == SPELL_RESURRECTION && caster->GetEntry() == NPC_KAELTHAS)
+        {
+            me->RemoveAurasDueToSpell(SPELL_PERMANENT_FEIGN_DEATH);
+            me->SetStandState(UNIT_STAND_STATE_STAND);
+            me->SetFullHealth();
+            scheduler.Schedule(6s, [&](TaskContext /*context*/)
+            {
+                _preventDeath = false;
+                _feigning = false;
+                me->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+                DoResetThreatList();
+                me->SetInCombatWithZone();
+                me->SetReactState(REACT_AGGRESSIVE);
+                if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
+                {
+                    AttackStart(target);
+                }
+                ScheduleEvents();
+            });
+        }
     }
 
     void JustDied(Unit* /*killer*/) override
     {
-        if (Creature* kael = _instance->GetCreature(DATA_KAELTHAS))
-        {
-            kael->AI()->DoAction(ACTION_PROGRESS_PHASE_CHECK);
-            if (!_hasDied)
-            {
-                Talk(SAY_SANGUINAR_DEATH);
-                DoCastSelf(SPELL_KAEL_PHASE_TWO, true);
-                kael->AI()->DoAction(ACTION_START_CAPERNIAN);
-                _hasDied = true;
-            }
-        }
+        Talk(SAY_ADVISOR_DEATH);
         scheduler.CancelAll();
+        DoCastAOE(SPELL_KAEL_PHASE_TWO, true);
     }
 
     void UpdateAI(uint32 diff) override
     {
-        if (!UpdateVictim())
+        scheduler.Update(diff);
+
+        if (_feigning)
             return;
 
-        scheduler.Update(diff);
+        if (!UpdateVictim())
+            return;
 
         if (me->HasUnitState(UNIT_STATE_CASTING))
             return;
@@ -828,26 +834,25 @@ struct npc_lord_sanguinar : public ScriptedAI
         DoMeleeAttackIfReady();
     }
 private:
-    InstanceScript* _instance;
-    bool _hasDied;
+    bool _preventDeath;
+    bool _feigning;
 };
 
-struct npc_capernian : public ScriptedAI
+struct npc_lord_sanguinar : public advisor_baseAI
 {
-    npc_capernian(Creature* creature) : ScriptedAI(creature) {
-        _instance = creature->GetInstanceScript();
-        scheduler.SetValidator([this]
-        {
-            return !me->HasUnitState(UNIT_STATE_CASTING);
-        });
-    }
+    npc_lord_sanguinar(Creature* creature) : advisor_baseAI(creature) { };
 
-    void Reset() override
+    void ScheduleEvents() override
     {
-        scheduler.CancelAll();
-        _hasDied = false;
-        me->SetReactState(REACT_PASSIVE);
+        ScheduleTimedEvent(0s, 2s, [&]{
+            DoCastSelf(SPELL_BELLOWING_ROAR);
+        }, 30s, 40s);
     }
+};
+
+struct npc_capernian : public advisor_baseAI
+{
+    npc_capernian(Creature* creature) : advisor_baseAI(creature) { }
 
     void AttackStart(Unit* who) override
     {
@@ -861,14 +866,10 @@ struct npc_capernian : public ScriptedAI
         }
     }
 
-    void JustEngagedWith(Unit* /*who*/) override
+    void ScheduleEvents() override
     {
-        if (!_hasDied)
+        ScheduleTimedEvent(0ms, [&]
         {
-            Talk(SAY_CAPERNIAN_AGGRO);
-        }
-        ScheduleTimedEvent(0ms, [&]{
-
             if (!me->CanCastSpell(SPELL_CAPERNIAN_FIREBALL))
             {
                 me->ResumeChasingVictim();
@@ -878,72 +879,22 @@ struct npc_capernian : public ScriptedAI
                 me->GetMotionMaster()->MoveChase(me->GetVictim(), 30.0f);
                 DoCastVictim(SPELL_CAPERNIAN_FIREBALL);
             }
-
         }, 2500ms);
-        ScheduleTimedEvent(7000ms, 10000ms, [&]{
+        ScheduleTimedEvent(7s, 10s, [&]{
             DoCastRandomTarget(SPELL_CONFLAGRATION, 0, 30.0f);
         }, 18500ms, 20500ms);
         ScheduleTimedEvent(3s, [&]{
             DoCastRandomTarget(SPELL_ARCANE_BURST, 0, 8.0f);
         }, 6s);
     }
-
-    void JustDied(Unit* /*killer*/) override
-    {
-        if (Creature* kael = _instance->GetCreature(DATA_KAELTHAS))
-        {
-            kael->AI()->DoAction(ACTION_PROGRESS_PHASE_CHECK);
-            if (!_hasDied)
-            {
-                Talk(SAY_CAPERNIAN_DEATH);
-                DoCastSelf(SPELL_KAEL_PHASE_TWO, true);
-                kael->AI()->DoAction(ACTION_START_TELONICUS);
-                _hasDied = true;
-            }
-        }
-        scheduler.CancelAll();
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim())
-            return;
-
-        scheduler.Update(diff);
-
-        if (me->HasUnitState(UNIT_STATE_CASTING))
-            return;
-
-        DoMeleeAttackIfReady();
-    }
-private:
-    InstanceScript* _instance;
-    bool _hasDied;
 };
 
-struct npc_telonicus : public ScriptedAI
+struct npc_telonicus : public advisor_baseAI
 {
-    npc_telonicus(Creature* creature) : ScriptedAI(creature) {
-        _instance = creature->GetInstanceScript();
-        scheduler.SetValidator([this]
-        {
-            return !me->HasUnitState(UNIT_STATE_CASTING);
-        });
-    }
+    npc_telonicus(Creature* creature) : advisor_baseAI(creature) { }
 
-    void Reset() override
+    void ScheduleEvents() override
     {
-        scheduler.CancelAll();
-        _hasDied = false;
-        me->SetReactState(REACT_PASSIVE);
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override
-    {
-        if (!_hasDied)
-        {
-            Talk(SAY_TELONICUS_AGGRO);
-        }
         ScheduleTimedEvent(0ms, [&]{
             DoCastVictim(SPELL_BOMB);
         }, 3600ms, 7100ms);
@@ -951,63 +902,14 @@ struct npc_telonicus : public ScriptedAI
             DoCastRandomTarget(SPELL_REMOTE_TOY, 0, 100.0f);
         }, 15750ms);
     }
-
-    void JustDied(Unit* /*killer*/) override
-    {
-        if (Creature* kael = _instance->GetCreature(DATA_KAELTHAS))
-        {
-            kael->AI()->DoAction(ACTION_PROGRESS_PHASE_CHECK);
-            if (!_hasDied)
-            {
-                Talk(SAY_TELONICUS_DEATH);
-                DoCastSelf(SPELL_KAEL_PHASE_TWO, true);
-                kael->AI()->DoAction(ACTION_START_WEAPONS);
-                _hasDied = true;
-            }
-        }
-        scheduler.CancelAll();
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim())
-            return;
-
-        scheduler.Update(diff);
-
-        if (me->HasUnitState(UNIT_STATE_CASTING))
-            return;
-
-        DoMeleeAttackIfReady();
-    }
-private:
-    InstanceScript* _instance;
-    bool _hasDied;
 };
 
-struct npc_thaladred : public ScriptedAI
+struct npc_thaladred : public advisor_baseAI
 {
-    npc_thaladred(Creature* creature) : ScriptedAI(creature) {
-        _instance = creature->GetInstanceScript();
-        scheduler.SetValidator([this]
-        {
-            return !me->HasUnitState(UNIT_STATE_CASTING);
-        });
-    }
+    npc_thaladred(Creature* creature) : advisor_baseAI(creature) { }
 
-    void Reset() override
+    void ScheduleEvents() override
     {
-        scheduler.CancelAll();
-        me->SetReactState(REACT_PASSIVE);
-        _hasDied = false;
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override
-    {
-        if (!_hasDied)
-        {
-            Talk(SAY_THALADRED_AGGRO);
-        }
         ScheduleTimedEvent(100ms, [&]
         {
             DoResetThreatList();
@@ -1016,16 +918,16 @@ struct npc_thaladred : public ScriptedAI
                 me->AddThreat(target, 10000000.0f);
                 Talk(EMOTE_THALADRED_FIXATE, target);
             }
-        }, 10000ms);
-        ScheduleTimedEvent(4000ms, 19350ms, [&]
+        }, 10s);
+        ScheduleTimedEvent(4s, 19350ms, [&]
         {
             DoCastVictim(SPELL_PSYCHIC_BLOW);
         }, 15700ms, 48900ms);
-        ScheduleTimedEvent(3000ms, 6050ms, [&]
+        ScheduleTimedEvent(3s, 6050ms, [&]
         {
             DoCastVictim(SPELL_REND);
         }, 15700ms, 48900ms);
-        ScheduleTimedEvent(3000ms, 6050ms, [&]
+        ScheduleTimedEvent(3s, 6050ms, [&]
         {
             if (Unit* victim = me->GetVictim())
             {
@@ -1036,56 +938,97 @@ struct npc_thaladred : public ScriptedAI
             }
         }, 3600ms, 15200ms);
     }
+};
 
-    void JustDied(Unit* /*killer*/) override
+// Sniffs show two kinds of vapor movement: a level wander around the spawn point, and moves toward a player. A vapor
+// that has headed for a player never wanders again. Apart from those at spawn, the moves toward a player start just
+// after 35879 ticks, so 35880, which 35879 triggers, starts them here. That link is inferred from the timing.
+struct npc_kaelthas_nether_vapor : public NullCreatureAI
+{
+    npc_kaelthas_nether_vapor(Creature* creature) : NullCreatureAI(creature) { }
+
+    void IsSummonedBy(WorldObject* /*summoner*/) override
     {
-        if (Creature* kael = _instance->GetCreature(DATA_KAELTHAS))
+        _spawnPos = me->GetPosition();
+        scheduler.Schedule(1400ms, [this](TaskContext context)
         {
-            kael->AI()->DoAction(ACTION_PROGRESS_PHASE_CHECK);
-            if (!_hasDied)
-            {
-                Talk(SAY_THALADRED_DEATH);
-                DoCastSelf(SPELL_KAEL_PHASE_TWO, true);
-                kael->AI()->DoAction(ACTION_START_SANGUINAR);
-                _hasDied = true;
-            }
-        }
+            Wander();
+            context.Repeat(1600ms);
+        });
+
+        // In sniffs, vapors head for a player at spawn as often as on a 35879 tick, but 35879 doesn't tick on
+        // apply.
+        DoCastAOE(SPELL_NETHER_VAPOR_TARGET_PLAYER, true);
+    }
+
+    // Set by 35880. The vapor aims 5 yd short of the player, aims again after 1.6 s, and stops after 3.2 s.
+    void SetGUID(ObjectGuid const& guid, int32 id) override
+    {
+        if (id != DATA_NETHER_VAPOR_TARGET)
+            return;
+
+        _targetGUID = guid;
         scheduler.CancelAll();
+        MoveTowardTarget();
+        scheduler.Schedule(1600ms, [this](TaskContext)
+        {
+            MoveTowardTarget();
+        }).Schedule(3200ms, [this](TaskContext)
+        {
+            me->StopMoving();
+        });
     }
 
     void UpdateAI(uint32 diff) override
     {
-        if (!UpdateVictim())
-            return;
-
         scheduler.Update(diff);
+    }
 
-        if (me->HasUnitState(UNIT_STATE_CASTING))
+private:
+    // A point within 11.5 yd of the spawn point, at its height. Weighting the distance toward the spawn point
+    // matches the sniffed wander: moves of 5.2 yd (median), and vapors 3 yd or more out mostly heading back in.
+    void Wander()
+    {
+        float const roll = frand(0.0f, 1.0f);
+        Position dest = _spawnPos;
+        dest.RelocatePolarOffset(frand(0.0f, 2.0f * M_PI), 11.5f * roll * std::sqrt(roll));
+        FlyTo(dest);
+    }
+
+    void MoveTowardTarget()
+    {
+        Unit* target = ObjectAccessor::GetUnit(*me, _targetGUID);
+        if (!target || !target->IsAlive())
             return;
 
-        DoMeleeAttackIfReady();
+        float const dist = me->GetExactDist(target);
+        if (dist <= 5.0f)
+        {
+            me->StopMoving();
+            return;
+        }
+
+        float const ratio = (dist - 5.0f) / dist;
+        Position const dest(me->GetPositionX() + (target->GetPositionX() - me->GetPositionX()) * ratio,
+            me->GetPositionY() + (target->GetPositionY() - me->GetPositionY()) * ratio,
+            me->GetPositionZ() + (target->GetPositionZ() - me->GetPositionZ()) * ratio);
+        FlyTo(dest);
     }
-private:
-    InstanceScript* _instance;
-    bool _hasDied;
-};
 
-class spell_kaelthas_kael_phase_two : public SpellScript
-{
-    PrepareSpellScript(spell_kaelthas_kael_phase_two);
-
-    bool Load() override
+    // Straight to dest at walking speed, 3 yd/s as in sniffs, with no turn on arrival. A move whose line crosses a
+    // wall or object is skipped.
+    void FlyTo(Position const& dest)
     {
-        if (GetCaster()->IsCreature())
-            if (InstanceScript* instance = GetCaster()->GetInstanceScript())
-                if (Creature* kael = instance->GetCreature(DATA_KAELTHAS))
-                    kael->AI()->SummonedCreatureDies(GetCaster()->ToCreature(), nullptr);
-        return true;
+        float x, y, z;
+        dest.GetPosition(x, y, z);
+        bool const isClear = me->GetMap()->isInLineOfSight(me->GetPositionX(), me->GetPositionY(),
+            me->GetPositionZ(), x, y, z, me->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing);
+        if (isClear)
+            me->GetMotionMaster()->MovePoint(0, x, y, z, FORCED_MOVEMENT_WALK, 0.0f, 0.0f, false);
     }
 
-    void Register() override
-    {
-    }
+    Position _spawnPos;
+    ObjectGuid _targetGUID;
 };
 
 class spell_kaelthas_remote_toy : public AuraScript
@@ -1119,21 +1062,6 @@ class spell_kaelthas_summon_weapons : public SpellScript
     void Register() override
     {
         OnEffectHitTarget += SpellEffectFn(spell_kaelthas_summon_weapons::HandleScriptEffect, EFFECT_0, SPELL_EFFECT_SCRIPT_EFFECT);
-    }
-};
-
-class spell_kaelthas_resurrection : public SpellScript
-{
-    PrepareSpellScript(spell_kaelthas_resurrection);
-
-    void HandleBeforeCast()
-    {
-        GetCaster()->GetAI()->SetData(DATA_RESURRECT_CAST, DATA_RESURRECT_CAST);
-    }
-
-    void Register() override
-    {
-        BeforeCast += SpellCastFn(spell_kaelthas_resurrection::HandleBeforeCast);
     }
 };
 
@@ -1201,7 +1129,7 @@ class spell_kaelthas_flame_strike : public AuraScript
     {
         GetUnitOwner()->RemoveAllAuras();
         GetUnitOwner()->CastSpell(GetUnitOwner(), SPELL_FLAME_STRIKE_DAMAGE, true);
-        GetUnitOwner()->ToCreature()->DespawnOrUnsummon(2000);
+        GetUnitOwner()->ToCreature()->DespawnOrUnsummon(2s);
     }
 
     void Register() override
@@ -1220,7 +1148,7 @@ public:
     bool Execute(uint64 /*execTime*/, uint32 /*diff*/) override
     {
         if (_owner->IsBeingTeleportedNear())
-            _owner->m_Events.AddEvent(new lapseTeleport(_owner), _owner->m_Events.CalculateTime(1));
+            _owner->m_Events.AddEventAtOffset(new lapseTeleport(_owner), 1ms);
         else if (!_owner->IsBeingTeleported())
         {
             _owner->CastSpell(_owner, SPELL_GRAVITY_LAPSE_KNOCKBACK, true);
@@ -1250,7 +1178,7 @@ class spell_kaelthas_gravity_lapse : public SpellScript
             if (Player* target = GetHitPlayer())
             {
                 GetCaster()->CastSpell(target, _currentSpellId++, true);
-                target->m_Events.AddEvent(new lapseTeleport(target), target->m_Events.CalculateTime(1));
+                target->m_Events.AddEventAtOffset(new lapseTeleport(target), 1ms);
             }
     }
 
@@ -1263,6 +1191,34 @@ private:
     uint32 _currentSpellId;
 };
 
+// 34480 - Gravity Lapse
+class spell_kaelthas_gravity_lapse_knockback : public AuraScript
+{
+    PrepareAuraScript(spell_kaelthas_gravity_lapse_knockback);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_GRAVITY_LAPSE_KNOCKUP });
+    }
+
+    // Effect 1 ticks every second with no trigger spell. On each tick, a player who has come within 4 yd of the
+    // floor is thrown back up.
+    void HandlePeriodic(AuraEffect const* /*aurEff*/)
+    {
+        PreventDefaultAction();
+
+        Unit* target = GetTarget();
+        if (target->GetPositionZ() - target->GetFloorZ() <= 4.0f)
+            target->CastSpell(target, SPELL_GRAVITY_LAPSE_KNOCKUP, true);
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(spell_kaelthas_gravity_lapse_knockback::HandlePeriodic, EFFECT_1,
+            SPELL_AURA_PERIODIC_TRIGGER_SPELL);
+    }
+};
+
 class spell_kaelthas_nether_beam : public SpellScript
 {
     PrepareSpellScript(spell_kaelthas_nether_beam);
@@ -1271,13 +1227,14 @@ class spell_kaelthas_nether_beam : public SpellScript
     {
         PreventHitEffect(effIndex);
 
-        ThreatContainer::StorageType const& ThreatList = GetCaster()-> GetThreatMgr().GetThreatList();
         std::list<Unit*> targetList;
-        for (ThreatContainer::StorageType::const_iterator itr = ThreatList.begin(); itr != ThreatList.end(); ++itr)
+        for (ThreatReference const* ref : GetCaster()->GetThreatMgr().GetUnsortedThreatList())
         {
-            Unit* target = ObjectAccessor::GetUnit(*GetCaster(), (*itr)->getUnitGuid());
-            if (target && target->IsPlayer())
-                targetList.push_back(target);
+            if (Unit* target = ref->GetVictim())
+            {
+                if (target->IsPlayer())
+                    targetList.push_back(target);
+            }
         }
 
         Acore::Containers::RandomResize(targetList, 5);
@@ -1291,20 +1248,131 @@ class spell_kaelthas_nether_beam : public SpellScript
     }
 };
 
+// 35865 - Summon Nether Vapor
 class spell_kaelthas_summon_nether_vapor : public SpellScript
 {
     PrepareSpellScript(spell_kaelthas_summon_nether_vapor);
 
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo(netherVaporSummonSpells);
+    }
+
     void HandleScriptEffect(SpellEffIndex effIndex)
     {
         PreventHitEffect(effIndex);
-        for (uint32 i = 0; i < 5; ++i)
-            GetCaster()->SummonCreature(NPC_NETHER_VAPOR, GetCaster()->GetPositionX() + 6 * cos(i / 5.0f * 2 * M_PI), GetCaster()->GetPositionY() + 6 * std::sin(i / 5.0f * 2 * M_PI), GetCaster()->GetPositionZ() + 7.0f + i, 0.0f, TEMPSUMMON_TIMED_DESPAWN, 30000);
+        Unit* caster = GetCaster();
+        for (uint32 spellId : netherVaporSummonSpells)
+            caster->CastSpell(caster, spellId, true);
     }
 
     void Register() override
     {
         OnEffectHitTarget += SpellEffectFn(spell_kaelthas_summon_nether_vapor::HandleScriptEffect, EFFECT_0, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+// 35861, 35862, 35863, 35864 - Summon Nether Vapor
+class spell_kaelthas_summon_nether_vapor_effect : public SpellScript
+{
+    PrepareSpellScript(spell_kaelthas_summon_nether_vapor_effect);
+
+    // Puts each vapor 10 yd from Kael'thas, the spell's radius. The core would use his combat reach instead,
+    // about 16 yd once Grow has enlarged him. Without an offset, the vapor would spawn on the floor, so raise
+    // it 5 yd.
+    void SetDest(SpellDestination& dest)
+    {
+        Unit* caster = GetCaster();
+        Position pos = caster->GetPosition();
+        caster->MovePositionToFirstCollision(pos, GetSpellInfo()->Effects[EFFECT_0].CalcRadius(caster),
+            caster->GetRelativeAngle(&dest._position));
+        pos.m_positionZ += 5.0f;
+        dest.Relocate(pos);
+    }
+
+    void Register() override
+    {
+        switch (m_scriptSpellId)
+        {
+            case SPELL_SUMMON_NETHER_VAPOR_FRONT:
+                OnDestinationTargetSelect += SpellDestinationTargetSelectFn(
+                    spell_kaelthas_summon_nether_vapor_effect::SetDest, EFFECT_0, TARGET_DEST_CASTER_FRONT);
+                break;
+            case SPELL_SUMMON_NETHER_VAPOR_LEFT:
+                OnDestinationTargetSelect += SpellDestinationTargetSelectFn(
+                    spell_kaelthas_summon_nether_vapor_effect::SetDest, EFFECT_0, TARGET_DEST_CASTER_LEFT);
+                break;
+            case SPELL_SUMMON_NETHER_VAPOR_RIGHT:
+                OnDestinationTargetSelect += SpellDestinationTargetSelectFn(
+                    spell_kaelthas_summon_nether_vapor_effect::SetDest, EFFECT_0, TARGET_DEST_CASTER_RIGHT);
+                break;
+            case SPELL_SUMMON_NETHER_VAPOR_BACK:
+                OnDestinationTargetSelect += SpellDestinationTargetSelectFn(
+                    spell_kaelthas_summon_nether_vapor_effect::SetDest, EFFECT_0, TARGET_DEST_CASTER_BACK);
+                break;
+            default:
+                break;
+        }
+    }
+};
+
+// 45960 - Nether Vapor Lightning
+class spell_kaelthas_nether_vapor_lightning : public AuraScript
+{
+    PrepareAuraScript(spell_kaelthas_nether_vapor_lightning);
+
+    bool Validate(SpellInfo const* spellInfo) override
+    {
+        return ValidateSpellInfo({ static_cast<uint32>(spellInfo->GetEffect(EFFECT_0).CalcValue()) });
+    }
+
+    // Every 0.5 s, sends a lightning bolt from the vapor to a random point around it, offset by whole yards
+    // from -9 to +10 on each axis, as in sniffs. The aura's effect value is the bolt's spell id, 45959 Astral
+    // Storm. Visual only.
+    void OnPeriodic(AuraEffect const* aurEff)
+    {
+        Unit* target = GetTarget();
+        target->CastSpell(target->GetPositionX() + irand(-9, 10), target->GetPositionY() + irand(-9, 10),
+            target->GetPositionZ() + irand(-9, 10), aurEff->GetAmount(), true);
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(spell_kaelthas_nether_vapor_lightning::OnPeriodic, EFFECT_0,
+            SPELL_AURA_PERIODIC_DUMMY);
+    }
+};
+
+// 35880 - Nether Vapor
+class spell_kaelthas_nether_vapor_target_player : public SpellScript
+{
+    PrepareSpellScript(spell_kaelthas_nether_vapor_target_player);
+
+    // In sniffs, a vapor heads for a player right after about 20% of its 35879 ticks, which trigger this spell,
+    // and picks no particular player. That this spell does the picking is inferred from that timing.
+    void FilterTargets(std::list<WorldObject*>& targets)
+    {
+        if (!roll_chance_i(20))
+        {
+            targets.clear();
+            return;
+        }
+
+        Acore::Containers::RandomResize(targets, 1);
+    }
+
+    void HandleScriptEffect(SpellEffIndex /*effIndex*/)
+    {
+        if (Creature* vapor = GetCaster()->ToCreature())
+            vapor->AI()->SetGUID(GetHitUnit()->GetGUID(), DATA_NETHER_VAPOR_TARGET);
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(
+            spell_kaelthas_nether_vapor_target_player::FilterTargets, EFFECT_0, TARGET_UNIT_SRC_AREA_ENEMY);
+        OnEffectHitTarget += SpellEffectFn(spell_kaelthas_nether_vapor_target_player::HandleScriptEffect, EFFECT_0,
+            SPELL_EFFECT_SCRIPT_EFFECT);
     }
 };
 
@@ -1380,16 +1448,19 @@ void AddSC_boss_kaelthas()
     RegisterTheEyeAI(npc_capernian);
     RegisterTheEyeAI(npc_telonicus);
     RegisterTheEyeAI(npc_thaladred);
-    RegisterSpellScript(spell_kaelthas_kael_phase_two);
+    RegisterTheEyeAI(npc_kaelthas_nether_vapor);
     RegisterSpellScript(spell_kaelthas_remote_toy);
     RegisterSpellScript(spell_kaelthas_summon_weapons);
-    RegisterSpellScript(spell_kaelthas_resurrection);
     RegisterSpellScript(spell_kaelthas_mind_control);
     RegisterSpellScript(spell_kaelthas_burn);
     RegisterSpellScript(spell_kaelthas_flame_strike);
     RegisterSpellScript(spell_kaelthas_gravity_lapse);
+    RegisterSpellScript(spell_kaelthas_gravity_lapse_knockback);
     RegisterSpellScript(spell_kaelthas_nether_beam);
     RegisterSpellScript(spell_kaelthas_summon_nether_vapor);
+    RegisterSpellScript(spell_kaelthas_summon_nether_vapor_effect);
+    RegisterSpellScript(spell_kaelthas_nether_vapor_lightning);
+    RegisterSpellScript(spell_kaelthas_nether_vapor_target_player);
     RegisterSpellScript(spell_kael_pyroblast);
     RegisterSpellScript(spell_kaelthas_remove_enchanted_weapons);
     RegisterSpellScript(spell_kaelthas_kael_explodes);

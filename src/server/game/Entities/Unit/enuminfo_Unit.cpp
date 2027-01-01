@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -36,7 +36,7 @@ AC_API_EXPORT EnumText EnumUtils<UnitFlags>::ToString(UnitFlags value)
         case UNIT_FLAG_NON_ATTACKABLE: return { "UNIT_FLAG_NON_ATTACKABLE", "UNIT_FLAG_NON_ATTACKABLE", "not attackable" };
         case UNIT_FLAG_DISABLE_MOVE: return { "UNIT_FLAG_DISABLE_MOVE", "UNIT_FLAG_DISABLE_MOVE", "" };
         case UNIT_FLAG_PLAYER_CONTROLLED: return { "UNIT_FLAG_PLAYER_CONTROLLED", "UNIT_FLAG_PLAYER_CONTROLLED", "controlled by player, use _IMMUNE_TO_PC instead of _IMMUNE_TO_NPC" };
-        case UNIT_FLAG_RENAME: return { "UNIT_FLAG_RENAME", "UNIT_FLAG_RENAME", "" };
+        case UNIT_FLAG_EVADING_HOME: return { "UNIT_FLAG_EVADING_HOME", "UNIT_FLAG_EVADING_HOME", "running home after an evade, allowed to swim" };
         case UNIT_FLAG_PREPARATION: return { "UNIT_FLAG_PREPARATION", "UNIT_FLAG_PREPARATION", "don't take reagents for spells with SPELL_ATTR5_NO_REAGENT_COST_WITH_AURA" };
         case UNIT_FLAG_UNK_6: return { "UNIT_FLAG_UNK_6", "UNIT_FLAG_UNK_6", "" };
         case UNIT_FLAG_NOT_ATTACKABLE_1: return { "UNIT_FLAG_NOT_ATTACKABLE_1", "UNIT_FLAG_NOT_ATTACKABLE_1", "?? (UNIT_FLAG_PLAYER_CONTROLLED | UNIT_FLAG_NOT_ATTACKABLE_1) is NON_PVP_ATTACKABLE" };
@@ -81,7 +81,7 @@ AC_API_EXPORT UnitFlags EnumUtils<UnitFlags>::FromIndex(std::size_t index)
         case 2: return UNIT_FLAG_NON_ATTACKABLE;
         case 3: return UNIT_FLAG_DISABLE_MOVE;
         case 4: return UNIT_FLAG_PLAYER_CONTROLLED;
-        case 5: return UNIT_FLAG_RENAME;
+        case 5: return UNIT_FLAG_EVADING_HOME;
         case 6: return UNIT_FLAG_PREPARATION;
         case 7: return UNIT_FLAG_UNK_6;
         case 8: return UNIT_FLAG_NOT_ATTACKABLE_1;
@@ -123,7 +123,7 @@ AC_API_EXPORT std::size_t EnumUtils<UnitFlags>::ToIndex(UnitFlags value)
         case UNIT_FLAG_NON_ATTACKABLE: return 2;
         case UNIT_FLAG_DISABLE_MOVE: return 3;
         case UNIT_FLAG_PLAYER_CONTROLLED: return 4;
-        case UNIT_FLAG_RENAME: return 5;
+        case UNIT_FLAG_EVADING_HOME: return 5;
         case UNIT_FLAG_PREPARATION: return 6;
         case UNIT_FLAG_UNK_6: return 7;
         case UNIT_FLAG_NOT_ATTACKABLE_1: return 8;

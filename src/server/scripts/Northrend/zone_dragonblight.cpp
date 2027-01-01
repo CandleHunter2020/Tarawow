@@ -1,28 +1,30 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AreaDefines.h"
 #include "AreaTriggerScript.h"
 #include "CellImpl.h"
-#include "Chat.h"
 #include "CombatAI.h"
+#include "CreatureGroups.h"
 #include "CreatureScript.h"
-#include "CreatureTextMgr.h"
 #include "GameObjectScript.h"
 #include "GridNotifiersImpl.h"
+#include "Log.h"
+#include "ObjectMgr.h"
 #include "PassiveAI.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
@@ -31,8 +33,10 @@
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "Vehicle.h"
+#include "WaypointMgr.h"
+#include <list>
+#include <unordered_map>
 
-// Ours
 /********
 QUEST Conversing With the Depths (12032)
 ********/
@@ -491,9 +495,9 @@ public:
                         HideNozdormu();
                         if (Creature* cr = GetCopy())
                             cr->AI()->Talk(SAY_HOURGLASS_END_2, GetPlayer());
-                        me->DespawnOrUnsummon(500);
+                        me->DespawnOrUnsummon(500ms);
                         if (GetCopy())
-                            GetCopy()->DespawnOrUnsummon(500);
+                            GetCopy()->DespawnOrUnsummon(500ms);
                         break;
                     }
             }
@@ -542,9 +546,23 @@ public:
                 me->SetFaction(me->ToTempSummon()->GetSummonerUnit()->GetFaction());
         }
 
+        bool CanAIAttack(Unit const* who) const override
+        {
+            switch (who->GetEntry())
+            {
+                case NPC_INFINITE_ASSAILANT:
+                case NPC_INFINITE_CHRONO_MAGUS:
+                case NPC_INFINITE_DESTROYER:
+                case NPC_INFINITE_TIMERENDER:
+                    return !who->IsFlying();
+                default:
+                    return false;
+            }
+        }
+
         void MoveInLineOfSight(Unit* who) override
         {
-            if (!me->GetVictim() && !who->IsFlying() && who->GetEntry() >= NPC_INFINITE_ASSAILANT && who->GetEntry() <= NPC_INFINITE_TIMERENDER)
+            if (!me->GetVictim() && CanAIAttack(who))
                 AttackStart(who);
         }
 
@@ -614,7 +632,7 @@ public:
             uint32 path = me->GetEntry() * 10 + urand(0, 4);
             if (me->GetPositionY() > -1150.0f)
                 path += 5;
-            me->GetMotionMaster()->MovePath(path, false);
+            me->GetMotionMaster()->MoveWaypoint(path, false);
         }
 
         void MovementInform(uint32 type, uint32 point) override
@@ -622,15 +640,15 @@ public:
             if (type != WAYPOINT_MOTION_TYPE)
                 return;
 
-            if (point == 8) // max-1
+            if (point == 9)
             {
                 Talk(0);
                 me->RemoveAllAuras();
-                me->DespawnOrUnsummon(1000);
+                me->DespawnOrUnsummon(1s);
                 if (TempSummon* summon = me->ToTempSummon())
                     if (Unit* owner = summon->GetSummonerUnit())
                         if (Player* player = owner->ToPlayer())
-                            player->KilledMonsterCredit(me->GetEntry());
+                            player->RewardPlayerAndGroupAtEvent(me->GetEntry(), player);
             }
         }
     };
@@ -656,8 +674,7 @@ enum WintergardeGryphon
     POINT_TAKE_OFF                              = 2,
 
     QUEST_FLIGHT_OF_THE_WINTERGARDE_DEFENDER    = 12237,
-    GO_TEMP_GRYPHON_STATION                     = 188679,
-    AREA_WINTERGARDE_KEEP                       = 4177
+    GO_TEMP_GRYPHON_STATION                     = 188679
 };
 
 class npc_wintergarde_gryphon : public VehicleAI
@@ -713,6 +730,9 @@ public:
 
     void UpdateAI(uint32 diff) override
     {
+        // dismounts the player once the gryphon leaves the areas whitelisted in conditions
+        VehicleAI::UpdateAI(diff);
+
         events.Update(diff);
         while (uint32 eventId = events.ExecuteEvent())
         {
@@ -727,7 +747,7 @@ public:
                 }
                 case EVENT_TAKE_OFF:
                 {
-                    me->DespawnOrUnsummon(4050);
+                    me->DespawnOrUnsummon(4050ms);
                     me->SetOrientation(2.5f);
                     me->SetSpeedRate(MOVE_FLIGHT, 1.0f);
                     Position pos = me->GetPosition();
@@ -790,7 +810,11 @@ class spell_q12237_rescue_villager : public SpellScript
             result = SPELL_FAILED_CUSTOM_ERROR;
         }
 
-        if (!GetCaster()->FindNearestCreature(NPC_HELPLESS_VILLAGER_A, 5.0f) && !GetCaster()->FindNearestCreature(NPC_HELPLESS_VILLAGER_B, 5.0f))
+        std::list<Creature*> villagers;
+        GetCaster()->GetCreatureListWithEntryInGrid(villagers, { NPC_HELPLESS_VILLAGER_A, NPC_HELPLESS_VILLAGER_B }, 5.0f);
+        villagers.remove_if([](Creature* c) { return !c->IsAlive() || c->HasAura(SPELL_RIDE_VEHICLE); });
+
+        if (villagers.empty())
         {
             extension = SPELL_CUSTOM_ERROR_MUST_BE_NEAR_HELPLESS_VILLAGER;
             result = SPELL_FAILED_CUSTOM_ERROR;
@@ -893,37 +917,567 @@ class spell_call_wintergarde_gryphon : public SpellScript
     }
 };
 
-class npc_heated_battle : public CreatureScript
-{
-public:
-    npc_heated_battle() : CreatureScript("npc_heated_battle") { }
+/*######
+## npc_heated_battle_captain - Wyrmrest Temple, "Heated Battle"
+######*/
 
-    CreatureAI* GetAI(Creature* pCreature) const override
+// Both captains hold a pass below the temple with a formation of conscripts and call in Scourge
+// waves. Iskandar also marches his squad between the southern pass, the eastern pass and the
+// shrine, and the waves depend on where he stands; Drayzen never leaves his, and his Ruby
+// Keeper strafes on its own clock.
+
+enum HeatedBattleCaptainNpcs
+{
+    NPC_CAPTAIN_ISKANDAR            = 27567,
+    NPC_CAPTAIN_DRAYZEN             = 27751
+};
+
+enum HeatedBattleCaptainSpells
+{
+    SPELL_CLEAVE                    = 42724,
+    SPELL_MORTAL_STRIKE             = 15708,
+    SPELL_WHIRLWIND                 = 38618,
+    SPELL_SUMMON_FRIGID_GHOUL       = 49329
+};
+
+enum HeatedBattleCaptainTexts
+{
+    SAY_MOVE_TO_SOUTH               = 0,
+    SAY_MOVE_TO_EAST                = 1,
+    SAY_MOVE_TO_SHRINE              = 2,
+    SAY_EMBERWYRM                   = 3,
+    SAY_SHRINE_HOLD                 = 4,
+    SAY_DRAGON_STRAFE               = 5
+};
+
+// A march id is both the offset into the captain's waypoint_data block and the action id the
+// conscripts' guid-scoped SmartAI reacts to through SMART_EVENT_ACTION_DONE.
+enum HeatedBattleCaptainMarch : int32
+{
+    MARCH_SOUTH_TO_EAST             = 0,
+    MARCH_EAST_TO_SOUTH             = 1,
+    MARCH_SOUTH_TO_SHRINE           = 2,
+    MARCH_CAMP_TO_SOUTH             = 3
+};
+
+enum HeatedBattleCaptainStation : uint8
+{
+    STATION_CAMP                    = 0,
+    STATION_SOUTH_PASS              = 1,
+    STATION_EAST_PASS               = 2,
+    STATION_SHRINE                  = 3
+};
+
+// creature_summon_groups ids, split 0-6 Iskandar / 7-9 Drayzen so wave path ids stay unique.
+enum HeatedBattleWaveGroup : uint8
+{
+    WAVE_SOUTH_NECROMANCER          = 0,    // Necromancer + 6 Geists
+    WAVE_SOUTH_ABOMINATION_2        = 1,    // Abomination + 2 Geists
+    WAVE_SOUTH_ABOMINATION_4        = 2,    // Abomination + 4 Geists
+    WAVE_SOUTH_ABOMINATION_6        = 3,    // Abomination + 6 Geists
+    WAVE_EAST_GEISTS                = 4,    // 6 Geists
+    WAVE_EAST_ABOMINATION           = 5,    // Abomination + 7 Geists
+    WAVE_SHRINE_GARRISON            = 6,    // Abomination + 6 Geists + 2 Necromancers, never moves
+    WAVE_HORDE_GEISTS               = 7,    // 4 Geists
+    WAVE_HORDE_ABOMINATION          = 8,    // Abomination + 6 Geists
+    WAVE_HORDE_NECROMANCER          = 9     // Necromancer + 7 Geists
+};
+
+enum HeatedBattleCaptainGroup : uint32
+{
+    GROUP_COMBAT                    = 1,
+    GROUP_STATION                   = 2,
+    GROUP_GHOUL                     = 3
+};
+
+// Waves land ~50s apart, and the strafe that ends the hold rides the same clock.
+constexpr Seconds WAVE_INTERVAL = 50s;
+
+// The captain warns his line as the dragon spawns and the squad moves 10.5s later
+constexpr Milliseconds STRAFE_TO_MARCH_DELAY = 10500ms;
+
+// Drayzen's dragon ignores his waves: 199.1-199.3s between runs in every capture
+constexpr Seconds HORDE_STRAFE_INTERVAL = 199s;
+
+enum RubyStrafeNpcs
+{
+    NPC_RUBY_KEEPER                 = 27530,
+    NPC_EMBERWYRM                   = 26286
+};
+
+enum RubyStrafeSpells
+{
+    SPELL_RUBY_INFERNO_STRAFE       = 49082,    // the aura the Ruby Keeper flies with
+    SPELL_RUBY_INFERNO_EFFECT       = 49083,    // its 1.5s tick, lands on a strafe bunny
+    SPELL_RUBY_INFERNO              = 49080,    // what the bunny drops - Scourge only
+    SPELL_EMBER_FLAME_STRAFE        = 49209,    // the Emberwyrm's mirror of the three above
+    SPELL_EMBER_FLAME_EFFECT        = 49210,
+    SPELL_EMBER_FLAME               = 49211,    // defenders only, and it does hurt them
+    SPELL_SUMMON_DAHLIAS_TEARS      = 57597     // gameobject 192773, the lingering flame patch
+};
+
+enum RubyStrafeLane : uint8
+{
+    LANE_EAST_PASS                  = 0,
+    LANE_SOUTH_PASS                 = 1,
+    LANE_HORDE_PASS                 = 2,    // Drayzen's, straight down over his line
+    LANE_EMBERWYRM                  = 3
+};
+
+struct npc_heated_battle_captain : public ScriptedAI
+{
+    npc_heated_battle_captain(Creature* creature) : ScriptedAI(creature) { }
+
+    void JustRespawned() override
     {
-        return new npc_heated_battleAI (pCreature);
+        scheduler.CancelAll();
+
+        _station = IsIskandar() ? STATION_CAMP : STATION_SOUTH_PASS;
+        _march = MARCH_CAMP_TO_SOUTH;
+        _marching = false;
+        _deployed = false;
+        _wave = 0;
+
+        ScriptedAI::JustRespawned();
     }
 
-    struct npc_heated_battleAI : public CombatAI
+    void Reset() override
     {
-        npc_heated_battleAI(Creature* c) : CombatAI(c) {}
+        scheduler.CancelGroup(GROUP_COMBAT);
+        me->SetEmoteState(EMOTE_STATE_READY2H);
 
-        void Reset() override
+        ScheduleGhoulSummons();
+
+        if (!_deployed)
         {
-            me->SetCorpseDelay(60);
-            CombatAI::Reset();
-            if (Unit* target = me->SelectNearestTarget(50.0f))
-                AttackStart(target);
+            _deployed = true;
+            BeginHold();
         }
+    }
 
-        void DamageTaken(Unit* who, uint32&, DamageEffectType, SpellSchoolMask) override
+    void JustEngagedWith(Unit* /*who*/) override
+    {
+        scheduler.CancelGroup(GROUP_GHOUL);
+
+        if (IsIskandar())
         {
-            if (who && who->IsPlayer())
+            scheduler.Schedule(3s, 7s, GROUP_COMBAT, [this](TaskContext context)
             {
-                me->SetLootRecipient(who);
-                me->LowerPlayerDamageReq(me->GetMaxHealth());
-            }
+                DoCastVictim(SPELL_CLEAVE);
+                context.Repeat(7s, 11s);
+            }).Schedule(11s, 16s, GROUP_COMBAT, [this](TaskContext context)
+            {
+                DoCastVictim(SPELL_MORTAL_STRIKE);
+                context.Repeat(11s, 16s);
+            }).Schedule(11s, 14s, GROUP_COMBAT, [this](TaskContext context)
+            {
+                DoCastSelf(SPELL_WHIRLWIND);
+                context.Repeat(19s, 22s);
+            });
+
+            return;
         }
-    };
+
+        scheduler.Schedule(5s, 8s, GROUP_COMBAT, [this](TaskContext context)
+        {
+            DoCastVictim(SPELL_CLEAVE);
+            context.Repeat(7s, 10s);
+        }).Schedule(3s, 6s, GROUP_COMBAT, [this](TaskContext context)
+        {
+            DoCastVictim(SPELL_MORTAL_STRIKE);
+            context.Repeat(10s, 14s);
+        }).Schedule(11s, 14s, GROUP_COMBAT, [this](TaskContext context)
+        {
+            DoCastSelf(SPELL_WHIRLWIND);
+            context.Repeat(11s, 14s);
+        });
+    }
+
+    // Marches can also be driven from outside (SmartAI, a GM command).
+    void DoAction(int32 action) override
+    {
+        switch (action)
+        {
+            case MARCH_SOUTH_TO_EAST:
+            case MARCH_EAST_TO_SOUTH:
+            case MARCH_SOUTH_TO_SHRINE:
+            case MARCH_CAMP_TO_SOUTH:
+                scheduler.CancelGroup(GROUP_STATION);
+                BeginMarch(static_cast<HeatedBattleCaptainMarch>(action));
+                break;
+            default:
+                break;
+        }
+    }
+
+    void WaypointPathEnded(uint32 /*nodeId*/, uint32 pathId) override
+    {
+        if (pathId != PathFor(_march))
+            return;
+
+        _marching = false;
+        _station = DestinationOf(_march);
+
+        // Drop the path again so a respawn does not pick the finished march back up.
+        me->LoadPath(0);
+        me->SetEmoteState(EMOTE_STATE_READY2H);
+
+        BeginHold();
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        scheduler.Update(diff);
+
+        if (!UpdateVictim())
+            return;
+
+        DoMeleeAttackIfReady();
+    }
+
+private:
+    // Only Iskandar walks between the passes; Drayzen holds his line for the whole event.
+    [[nodiscard]] bool IsIskandar() const { return me->GetEntry() == NPC_CAPTAIN_ISKANDAR; }
+
+    [[nodiscard]] static RubyStrafeLane LaneFor(HeatedBattleCaptainMarch march)
+    {
+        switch (march)
+        {
+            case MARCH_EAST_TO_SOUTH:
+                return LANE_EAST_PASS;
+            case MARCH_SOUTH_TO_EAST:
+            case MARCH_CAMP_TO_SOUTH:
+            default:
+                return LANE_SOUTH_PASS;
+        }
+    }
+
+    void SummonStrafingDragon(RubyStrafeLane lane) const
+    {
+        // waypoint_data at (entry * 100) + lane: 2753000-2753002 for the Ruby Keeper's three
+        // lanes (two Alliance, one Horde), 2628600 for the Emberwyrm's only one.
+        bool const emberwyrm = lane == LANE_EMBERWYRM;
+        uint32 const entry = emberwyrm ? NPC_EMBERWYRM : NPC_RUBY_KEEPER;
+        uint32 const pathId = entry * 100 + (emberwyrm ? 0 : lane);
+
+        WaypointPath const* path = sWaypointMgr->GetPath(pathId);
+        if (!path || path->Nodes.empty())
+        {
+            LOG_ERROR("sql.sql", "npc_heated_battle_captain: ruby strafe has no waypoint path {}.", pathId);
+            return;
+        }
+
+        // A SMART_EVENT_WAYPOINT_ENDED row despawns it at the end of the line, so this is only
+        // the backstop for a summon whose path never starts.
+        WaypointNode const& head = path->Nodes.front();
+        TempSummon* dragon = me->SummonCreature(entry, head.X, head.Y, head.Z, 0.0f,
+            TEMPSUMMON_TIMED_DESPAWN, 2 * MINUTE * IN_MILLISECONDS);
+        if (!dragon)
+            return;
+
+        dragon->setActive(true);
+
+        if (!emberwyrm)
+            dragon->ReplaceAllUnitFlags(UNIT_FLAG_NONE);
+
+        dragon->SetReactState(REACT_PASSIVE);
+
+        dragon->SetDisableGravity(true);
+        dragon->CastSpell(dragon, emberwyrm ? SPELL_EMBER_FLAME_STRAFE : SPELL_RUBY_INFERNO_STRAFE, true);
+
+        dragon->LoadPath(pathId);
+        dragon->GetMotionMaster()->MoveWaypoint(pathId, false);
+    }
+
+    // Armed from Reset and cancelled when the captain is pulled in. Only the captain's combat
+    // state gates it: a conscript fighting on its own still summons.
+    void ScheduleGhoulSummons()
+    {
+        scheduler.CancelGroup(GROUP_GHOUL);
+        scheduler.Schedule(15s, 20s, GROUP_GHOUL, [this](TaskContext context)
+        {
+            DoCastSelf(SPELL_SUMMON_FRIGID_GHOUL, true);
+
+            if (CreatureGroup* formation = me->GetFormation())
+                for (auto const& itr : formation->GetMembers())
+                    if (itr.first != me && itr.first->IsAlive())
+                        itr.first->CastSpell(itr.first, SPELL_SUMMON_FRIGID_GHOUL, true);
+
+            context.Repeat(15s, 20s);
+        });
+    }
+
+    // The squad's waypoint_data path ids are laid out as (creature.guid * 10) + march.
+    [[nodiscard]] uint32 PathFor(HeatedBattleCaptainMarch march) const
+    {
+        return me->GetSpawnId() * 10 + static_cast<uint32>(march);
+    }
+
+    [[nodiscard]] static HeatedBattleCaptainStation DestinationOf(HeatedBattleCaptainMarch march)
+    {
+        switch (march)
+        {
+            case MARCH_SOUTH_TO_EAST:
+                return STATION_EAST_PASS;
+            case MARCH_SOUTH_TO_SHRINE:
+                return STATION_SHRINE;
+            case MARCH_EAST_TO_SOUTH:
+            case MARCH_CAMP_TO_SOUTH:
+            default:
+                return STATION_SOUTH_PASS;
+        }
+    }
+
+    [[nodiscard]] static uint8 TextFor(HeatedBattleCaptainStation destination)
+    {
+        switch (destination)
+        {
+            case STATION_EAST_PASS:
+                return SAY_MOVE_TO_EAST;
+            case STATION_SHRINE:
+                return SAY_MOVE_TO_SHRINE;
+            case STATION_CAMP:
+            case STATION_SOUTH_PASS:
+            default:
+                return SAY_MOVE_TO_SOUTH;
+        }
+    }
+
+    void BeginMarch(HeatedBattleCaptainMarch march)
+    {
+        if (_marching)
+            return;
+
+        uint32 const pathId = PathFor(march);
+        if (!sWaypointMgr->GetPath(pathId))
+        {
+            LOG_ERROR("sql.sql", "npc_heated_battle_captain: creature {} has no waypoint path {}.",
+                me->GetGUID().ToString(), pathId);
+            return;
+        }
+
+        _marching = true;
+        _march = march;
+
+        // The garrison is dug in before the squad arrives, so it spawns as the charge starts.
+        if (march == MARCH_SOUTH_TO_SHRINE)
+            SummonWave(WAVE_SHRINE_GARRISON);
+
+        Talk(TextFor(DestinationOf(march)));
+
+        // Each conscript's guid-scoped SmartAI walks its own copy of the march off this action.
+        if (CreatureGroup* formation = me->GetFormation())
+            for (auto const& itr : formation->GetMembers())
+                if (itr.first != me && itr.first->IsAlive() && itr.first->AI())
+                    itr.first->AI()->DoAction(march);
+
+        // Push the next volley back so the squad sets off first; a long march can still see one.
+        scheduler.DelayGroup(GROUP_GHOUL, 15s, 20s);
+
+        me->LoadPath(pathId);
+        me->GetMotionMaster()->MoveWaypoint(pathId, false);
+    }
+
+    void BeginHold()
+    {
+        _wave = 0;
+
+        if (IsIskandar() && _station == STATION_CAMP)
+        {
+            // The squad forms up in the camp and heads down to the southern pass on its own.
+            scheduler.Schedule(5s, GROUP_STATION, [this](TaskContext /*context*/)
+            {
+                BeginMarch(MARCH_CAMP_TO_SOUTH);
+            });
+
+            return;
+        }
+
+        if (IsIskandar() && _station == STATION_SHRINE)
+        {
+            // The push is never won: it ends when the Emberwyrm burns the squad off the shrine
+            // and the event forms up at the camp again.
+            Talk(SAY_SHRINE_HOLD);
+
+            scheduler.Schedule(90s, GROUP_STATION, [this](TaskContext context)
+            {
+                SummonStrafingDragon(LANE_EMBERWYRM);
+                Talk(SAY_EMBERWYRM);
+
+                context.Schedule(STRAFE_TO_MARCH_DELAY, GROUP_STATION, [this](TaskContext /*context*/)
+                {
+                    if (CreatureGroup* formation = me->GetFormation())
+                        formation->DespawnFormation(0ms, 60s);
+                    else
+                        me->DespawnOrUnsummon(0s, 60s);
+                });
+            });
+
+            return;
+        }
+
+        if (!IsIskandar())
+        {
+            scheduler.Schedule(HORDE_STRAFE_INTERVAL, GROUP_STATION, [this](TaskContext context)
+            {
+                SummonStrafingDragon(LANE_HORDE_PASS);
+                Talk(SAY_DRAGON_STRAFE);
+                context.Repeat();
+            });
+        }
+
+        // Three waves at a pass before the squad moves on. TODO: the real trigger is unknown.
+        scheduler.Schedule(10s, GROUP_STATION, [this](TaskContext context)
+        {
+            SummonWave(WaveGroupFor(_wave));
+            ++_wave;
+
+            // Drayzen never leaves, so his waves keep coming for as long as he is standing.
+            if (IsIskandar() && _wave >= 3)
+            {
+                CallStrafe();
+                return;
+            }
+
+            context.Repeat(WAVE_INTERVAL);
+        });
+    }
+
+    // The squad walks a fixed graph:
+    //   CAMP        -> SOUTH PASS   (the only camp route in the sniff, twice)
+    //   EAST PASS   -> SOUTH PASS
+    //   SOUTH PASS  -> EAST PASS, or occasionally the push on to the shrine
+    //   SHRINE      -> despawn, and the whole event forms up again at the camp
+    [[nodiscard]] HeatedBattleCaptainMarch NextMarch() const
+    {
+        if (_station == STATION_EAST_PASS)
+            return MARCH_EAST_TO_SOUTH;
+
+        // TODO: what picks the shrine is unknown.
+        return roll_chance_i(50) ? MARCH_SOUTH_TO_SHRINE : MARCH_SOUTH_TO_EAST;
+    }
+
+    void CallStrafe()
+    {
+        scheduler.Schedule(WAVE_INTERVAL, GROUP_STATION, [this](TaskContext context)
+        {
+            // The captain can be out of combat while its conscripts are still holding.
+            if (me->GetFormation() && me->GetFormation()->IsFormationInCombat())
+            {
+                context.Repeat(5s);
+                return;
+            }
+
+            HeatedBattleCaptainMarch const march = NextMarch();
+
+            // None of the three captured pushes had a strafe before it.
+            if (march == MARCH_SOUTH_TO_SHRINE)
+            {
+                BeginMarch(march);
+                return;
+            }
+
+            SummonStrafingDragon(LaneFor(march));
+            Talk(SAY_DRAGON_STRAFE);
+
+            context.Schedule(STRAFE_TO_MARCH_DELAY, GROUP_STATION, [this, march](TaskContext /*context*/)
+            {
+                BeginMarch(march);
+            });
+        });
+    }
+
+    [[nodiscard]] uint8 WaveGroupFor(uint8 wave) const
+    {
+        // Random: the south order is unknown, and the Horde's sniffed 9/8 alternation has no slot
+        // for group 7.
+        if (!IsIskandar())
+            return RAND(WAVE_HORDE_GEISTS, WAVE_HORDE_ABOMINATION, WAVE_HORDE_NECROMANCER);
+
+        if (_station == STATION_EAST_PASS)
+            return (wave % 2) ? WAVE_EAST_ABOMINATION : WAVE_EAST_GEISTS;
+
+        return RAND(WAVE_SOUTH_NECROMANCER, WAVE_SOUTH_ABOMINATION_2, WAVE_SOUTH_ABOMINATION_4,
+            WAVE_SOUTH_ABOMINATION_6);
+    }
+
+    void SummonWave(uint8 group)
+    {
+        std::list<TempSummon*> summons;
+        me->SummonCreatureGroup(group, &summons);
+
+        std::unordered_map<uint32, uint32> slot;
+        for (TempSummon* summon : summons)
+        {
+            uint32 const pathId = summon->GetEntry() * 100 + group * 10 + slot[summon->GetEntry()]++;
+
+            if (!sWaypointMgr->GetPath(pathId))
+                continue;
+
+            summon->LoadPath(pathId);
+            summon->GetMotionMaster()->MoveWaypoint(pathId, false);
+        }
+    }
+
+    HeatedBattleCaptainStation _station = STATION_CAMP;
+    HeatedBattleCaptainMarch _march = MARCH_CAMP_TO_SOUTH;
+    bool _marching = false;
+    bool _deployed = false;
+    uint8 _wave = 0;
+};
+
+struct npc_ruby_strafe_bunny : public NullCreatureAI
+{
+    npc_ruby_strafe_bunny(Creature* creature) : NullCreatureAI(creature) { }
+
+    void SpellHit(Unit* /*caster*/, SpellInfo const* spellInfo) override
+    {
+        uint32 fire;
+        switch (spellInfo->Id)
+        {
+            case SPELL_RUBY_INFERNO_EFFECT:
+                fire = SPELL_RUBY_INFERNO;
+                break;
+            case SPELL_EMBER_FLAME_EFFECT:
+                fire = SPELL_EMBER_FLAME;
+                break;
+            default:
+                return;
+        }
+
+        DoCastSelf(fire, true);
+
+        // The patch goes down about six and a half seconds behind the fire.
+        scheduler.Schedule(6500ms, [this](TaskContext /*context*/)
+        {
+            DoCastSelf(SPELL_SUMMON_DAHLIAS_TEARS, true);
+        });
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        scheduler.Update(diff);
+    }
+};
+
+class spell_ruby_arrow : public SpellScript
+{
+    PrepareSpellScript(spell_ruby_arrow);
+
+    void FilterTargets(std::list<WorldObject*>& targets)
+    {
+        if (targets.size() <= 1)
+            return;
+
+        targets.sort(Acore::ObjectDistanceOrderPred(GetCaster()));
+        targets.resize(1);
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_ruby_arrow::FilterTargets,
+            EFFECT_0, TARGET_UNIT_CONE_ENTRY);
+    }
 };
 
 enum eFrostmourneCavern
@@ -1056,19 +1610,19 @@ public:
             if (fromReset)
             {
                 if (Creature* c = me->FindNearestCreature(NPC_SAC_LIGHTS_VENGEANCE, 150.0f, true))
-                    c->DespawnOrUnsummon(1);
+                    c->DespawnOrUnsummon(1ms);
                 if (Creature* c = me->FindNearestCreature(NPC_SAC_LIGHTS_VENGEANCE_VEH_1, 150.0f, true))
                     c->RemoveAllAuras();
             }
             if (Creature* c = me->FindNearestCreature(NPC_SAC_LIGHTS_VENGEANCE_VEH_2, 150.0f, true))
-                c->DespawnOrUnsummon(1);
+                c->DespawnOrUnsummon(1ms);
             if (GameObject* go = me->FindNearestGameObject(GO_SAC_LIGHTS_VENGEANCE_1, 150.0f))
                 go->Delete();
             if (GameObject* go = me->FindNearestGameObject(GO_SAC_LIGHTS_VENGEANCE_2, 150.0f))
                 go->Delete();
             WretchedGhoulCleaner cleaner;
             Acore::CreatureWorker<WretchedGhoulCleaner> worker(me, cleaner);
-            Cell::VisitGridObjects(me, worker, 150.0f);
+            Cell::VisitObjects(me, worker, 150.0f);
         }
 
         void Reset() override
@@ -1094,9 +1648,9 @@ public:
             me->GetMotionMaster()->Clear();
         }
 
-        void SetGUID(ObjectGuid guid, int32  /*id*/) override
+        void SetGUID(ObjectGuid const& guid, int32  /*id*/) override
         {
-            if (playerGUID || events.GetNextEventTime(998) || events.GetNextEventTime(2))
+            if (playerGUID || events.HasTimeUntilEvent(998) || events.HasTimeUntilEvent(2))
                 return;
 
             me->setActive(true);
@@ -1282,7 +1836,7 @@ public:
                     {
                         WretchedGhoulCleaner cleaner;
                         Acore::CreatureWorker<WretchedGhoulCleaner> worker(me, cleaner);
-                        Cell::VisitGridObjects(me, worker, 150.0f);
+                        Cell::VisitObjects(me, worker, 150.0f);
 
                         if (Creature* c = me->FindNearestCreature(NPC_SAC_LIGHTS_VENGEANCE, 150.0f, true))
                             if (Creature* v = me->FindNearestCreature(NPC_SAC_VEGARD_1, 50.0f, true))
@@ -1290,18 +1844,18 @@ public:
                                 {
                                     c->CastSpell(v, SPELL_SAC_KILL_VEGARD, true);
                                     v->SetDisplayId(11686);
-                                    v->DespawnOrUnsummon(1000);
+                                    v->DespawnOrUnsummon(1s);
                                     b->CastSpell(b, SPELL_SAC_HOLY_BOMB_EXPLOSION, true);
                                     b->CastSpell(b, SPELL_SAC_SUMMON_GO_2, true);
                                     if (Unit* vb = c->GetVehicleBase())
                                     {
                                         if (Unit* pass = vb->GetVehicleKit()->GetPassenger(0))
                                             if (pass->IsCreature())
-                                                pass->ToCreature()->DespawnOrUnsummon(1);
+                                                pass->ToCreature()->DespawnOrUnsummon(1ms);
                                         vb->RemoveAllAuras();
-                                        vb->ToCreature()->DespawnOrUnsummon(1);
+                                        vb->ToCreature()->DespawnOrUnsummon(1ms);
                                     }
-                                    c->ToCreature()->DespawnOrUnsummon(1);
+                                    c->ToCreature()->DespawnOrUnsummon(1ms);
                                 }
                     }
                     break;
@@ -1326,7 +1880,7 @@ public:
             if (spell->Id == SPELL_SAC_REPEL_HAMMER && target->IsCreature())
             {
                 target->CastSpell((Unit*)nullptr, SPELL_SAC_THROW_HAMMER, true);
-                target->ToCreature()->DespawnOrUnsummon(1);
+                target->ToCreature()->DespawnOrUnsummon(1ms);
                 if (Unit* c = target->GetVehicleBase())
                     c->RemoveAurasDueToSpell(SPELL_SAC_HOLY_ZONE_AURA);
             }
@@ -1416,7 +1970,7 @@ public:
             {
                 me->CastSpell(me, SPELL_SAC_GHOUL_EXPLODE, true);
                 me->KillSelf();
-                me->m_Events.KillAllEvents(true);
+                me->m_Events.KillAllEvents(false);
                 Deactivate();
             }
         }
@@ -1440,7 +1994,7 @@ public:
         {
             me->SetDisplayId(me->GetNativeDisplayId());
             me->CastSpell(me, SPELL_SAC_EMERGE, true);
-            me->m_Events.AddEvent(new SACActivateEvent(me), me->m_Events.CalculateTime(4000));
+            me->m_Events.AddEventAtOffset(new SACActivateEvent(me), 4s);
         }
 
         void Deactivate()
@@ -1453,7 +2007,7 @@ public:
         void JustDied(Unit* /*killer*/) override
         {
             me->RemoveAurasDueToSpell(SPELL_SAC_GHOUL_AREA_AURA);
-            me->m_Events.AddEvent(new SACDeactivateEvent(me), me->m_Events.CalculateTime(4000));
+            me->m_Events.AddEventAtOffset(new SACDeactivateEvent(me), 4s);
         }
 
         void JustRespawned() override
@@ -1560,7 +2114,7 @@ public:
         void JustDied(Unit* /*killer*/) override
         {
             Talk(1);
-            me->DespawnOrUnsummon(10000);
+            me->DespawnOrUnsummon(10s);
             if (Creature* c = me->FindNearestCreature(NPC_SAC_LICH_KING, 200.0f, true))
                 c->AI()->SetData(3, 3);
         }
@@ -1616,6 +2170,12 @@ public:
     };
 };
 
+enum SpiritualInsight
+{
+    SPELL_SPIRITUAL_INSIGHT = 47189,
+    GUID_TOALUU_THE_MYSTIC  = 117657
+};
+
 class npc_spiritual_insight : public CreatureScript
 {
 public:
@@ -1651,20 +2211,30 @@ public:
             if (!summoner || !summoner->IsPlayer())
                 return;
 
+            Player* player = summoner->ToPlayer();
             uint8 id = GetSpeachId();
-            std::string const& text = sCreatureTextMgr->GetLocalizedChatString(me->GetEntry(), 0, id, 0, LOCALE_enUS);
-            WorldPacket data;
-            ChatHandler::BuildChatPacket(data, CHAT_MSG_MONSTER_WHISPER, LANG_UNIVERSAL, me->GetGUID(), summoner->GetGUID(), text, CHAT_TAG_NONE, "Toalu'u the Mystic");
-            summoner->ToPlayer()->SendDirectMessage(&data);
+            if (Creature* toaluu = FindToaluu())
+                toaluu->AI()->Talk(id, player);
 
             if (id == 1)
-                if (Aura* aura = summoner->ToUnit()->GetAura(47189)) // Transform Aura
+                if (Aura* aura = player->GetAura(SPELL_SPIRITUAL_INSIGHT))
                     aura->SetDuration(aura->GetDuration() - MINUTE * IN_MILLISECONDS);
+        }
+
+        // A flight resumed at login after a restart starts far from Moa'ki Harbor, so nothing may have loaded his grid yet.
+        Creature* FindToaluu() const
+        {
+            CreatureData const* data = sObjectMgr->GetCreatureData(GUID_TOALUU_THE_MYSTIC);
+            if (!data)
+                return nullptr;
+
+            Map* map = me->GetMap();
+            map->LoadGrid(data->posX, data->posY);
+            auto const bounds = map->GetCreatureBySpawnIdStore().equal_range(GUID_TOALUU_THE_MYSTIC);
+            return bounds.first != bounds.second ? bounds.first->second : nullptr;
         }
     };
 };
-
-// Theirs
 
 /*#####
 # npc_commander_eligor_dawnbringer
@@ -2036,12 +2606,8 @@ enum StrengthenAncientsMisc
 {
     SAY_WALKER_FRIENDLY         = 0,
     SAY_WALKER_ENEMY            = 1,
-    SAY_LOTHALOR                = 0,
 
     SPELL_CREATE_ITEM_BARK      = 47550,
-    SPELL_CONFUSED              = 47044,
-
-    NPC_LOTHALOR                = 26321
 };
 
 class spell_q12096_q12092_dummy : public SpellScript
@@ -2069,7 +2635,7 @@ class spell_q12096_q12092_dummy : public SpellScript
         {
             tree->CastSpell(player, SPELL_CREATE_ITEM_BARK);
             tree->AI()->Talk(SAY_WALKER_FRIENDLY, player);
-            tree->DespawnOrUnsummon(1000);
+            tree->DespawnOrUnsummon(1s);
         }
         else if (roll == 0) // enemy version
         {
@@ -2082,27 +2648,6 @@ class spell_q12096_q12092_dummy : public SpellScript
     void Register() override
     {
         OnEffectHitTarget += SpellEffectFn(spell_q12096_q12092_dummy::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
-    }
-};
-
-class spell_q12096_q12092_bark : public SpellScript
-{
-    PrepareSpellScript(spell_q12096_q12092_bark);
-
-    void HandleDummy(SpellEffIndex /*effIndex*/)
-    {
-        Creature* lothalor = GetHitCreature();
-        if (!lothalor || lothalor->GetEntry() != NPC_LOTHALOR)
-            return;
-
-        lothalor->AI()->Talk(SAY_LOTHALOR);
-        lothalor->RemoveAura(SPELL_CONFUSED);
-        lothalor->DespawnOrUnsummon(4000);
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_q12096_q12092_bark::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
     }
 };
 
@@ -2137,12 +2682,13 @@ public:
         {
             _textCounter = 1;
             _playerGUID.Clear();
+            _events.Reset();
         }
 
         void JustEngagedWith(Unit* who) override
         {
-            _events.ScheduleEvent(EVENT_HEMORRHAGE, urand(5000, 8000));
-            _events.ScheduleEvent(EVENT_KIDNEY_SHOT, urand(12000, 15000));
+            _events.ScheduleEvent(EVENT_HEMORRHAGE, 5s, 8s);
+            _events.ScheduleEvent(EVENT_KIDNEY_SHOT, 12s, 15s);
 
             if (Player* player = who->ToPlayer())
                 Talk (SAY_AGGRO, player);
@@ -2242,9 +2788,153 @@ class spell_dragonblight_corrosive_spit : public AuraScript
     }
 };
 
+// 48297 - Hand Over Reins
+enum HandOverReins
+{
+    SPELL_ONSLAUGHT_RIDING_CROP = 48290
+};
+
+class spell_handover_reins : public SpellScript
+{
+    PrepareSpellScript(spell_handover_reins);
+
+    void HandleScriptEffect(SpellEffIndex /*effIndex*/)
+    {
+        GetCaster()->RemoveAura(SPELL_ONSLAUGHT_RIDING_CROP);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_handover_reins::HandleScriptEffect, EFFECT_1, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+enum FlameFurySpells
+{
+    SPELL_FLAME_FURY_1 = 50351,
+    SPELL_FLAME_FURY_2 = 50353,
+    SPELL_FLAME_FURY_3 = 50354,
+    SPELL_FLAME_FURY_4 = 50355,
+    SPELL_FLAME_FURY_5 = 50357
+};
+
+// 50348 - Flame Fury
+class spell_dragonblight_flame_fury : public AuraScript
+{
+    PrepareAuraScript(spell_dragonblight_flame_fury);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo(spellIds);
+    }
+
+    void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        if (Unit* owner = GetUnitOwner())
+            if (GetTargetApplication()->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE && !owner->IsAlive())
+                owner->CastSpell(owner, Acore::Containers::SelectRandomContainerElement(spellIds), true);
+    }
+
+private:
+    std::array<uint32, 5> const spellIds = { SPELL_FLAME_FURY_1, SPELL_FLAME_FURY_2, SPELL_FLAME_FURY_3, SPELL_FLAME_FURY_4, SPELL_FLAME_FURY_5 };
+
+    void Register() override
+    {
+        OnEffectRemove += AuraEffectRemoveFn(spell_dragonblight_flame_fury::OnRemove, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
+enum DevourGhoulSpells
+{
+    SPELL_DEVOUR_GHOUL_RIDE_VEHICLE = 50437,
+    SPELL_DEVOUR_PERIODIC           = 50432,
+    SPELL_NOURISHMENT               = 50443
+};
+
+// 50430 - Devour Ghoul
+class spell_dragonblight_devour_ghoul: public SpellScript
+{
+    PrepareSpellScript(spell_dragonblight_devour_ghoul);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_DEVOUR_GHOUL_RIDE_VEHICLE });
+    }
+
+    void HandleScriptEffect(SpellEffIndex /*effIndex*/)
+    {
+        if (GetCaster())
+        {
+            GetHitUnit()->CastSpell(GetCaster(), SPELL_DEVOUR_GHOUL_RIDE_VEHICLE, true);
+            GetCaster()->CastSpell(GetHitUnit(), SPELL_DEVOUR_PERIODIC, true);
+        }
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_dragonblight_devour_ghoul::HandleScriptEffect, EFFECT_0, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+// 50432 - Devour Ghoul
+class spell_dragonblight_devour_ghoul_periodic : public AuraScript
+{
+    PrepareAuraScript(spell_dragonblight_devour_ghoul_periodic);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_NOURISHMENT });
+    }
+
+    void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        if (GetTargetApplication()->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE && GetCaster())
+            GetCaster()->CastSpell(GetCaster(), SPELL_NOURISHMENT, true);
+
+        if (GetUnitOwner() && GetUnitOwner()->ToCreature())
+        {
+            GetUnitOwner()->ExitVehicle();
+            GetUnitOwner()->ToCreature()->DespawnOrUnsummon(2s);
+        }
+    }
+
+    void Register() override
+    {
+        OnEffectRemove += AuraEffectRemoveFn(spell_dragonblight_devour_ghoul_periodic::OnRemove, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
+enum LapsingDream
+{
+    SPELL_LAPSING_DREAM_SLOW = 51928
+};
+
+class spell_alystros_lapsing_dream_aura : public AuraScript
+{
+    PrepareAuraScript(spell_alystros_lapsing_dream_aura);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_LAPSING_DREAM_SLOW });
+    }
+
+    void HandlePeriodic(AuraEffect const* /*aurEff*/)
+    {
+        PreventDefaultAction();
+
+        // default trigger makes the victim the caster, and 51928's area targets then find nobody
+        if (Unit* caster = GetCaster())
+            caster->AddAura(SPELL_LAPSING_DREAM_SLOW, GetTarget());
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(spell_alystros_lapsing_dream_aura::HandlePeriodic, EFFECT_0, SPELL_AURA_PERIODIC_TRIGGER_SPELL);
+    }
+};
+
 void AddSC_dragonblight()
 {
-    // Ours
     new npc_conversing_with_the_depths_trigger();
     new go_the_pearl_of_the_depths();
     new npc_hourglass_of_eternity();
@@ -2255,7 +2945,9 @@ void AddSC_dragonblight()
     RegisterSpellScript(spell_q12237_rescue_villager);
     RegisterSpellScript(spell_q12237_drop_off_villager);
     RegisterSpellScript(spell_call_wintergarde_gryphon);
-    new npc_heated_battle();
+    RegisterCreatureAI(npc_heated_battle_captain);
+    RegisterCreatureAI(npc_ruby_strafe_bunny);
+    RegisterSpellScript(spell_ruby_arrow);
     RegisterSpellScript(spell_q12478_frostmourne_cavern);
     RegisterSpellScript(spell_q12243_fire_upon_the_waters_aura);
     new npc_q24545_lich_king();
@@ -2265,12 +2957,13 @@ void AddSC_dragonblight()
     new npc_q24545_vegard_dummy();
     new npc_q24545_vegard();
     new npc_spiritual_insight();
-
-    // Theirs
     new npc_commander_eligor_dawnbringer();
     RegisterSpellScript(spell_q12096_q12092_dummy);
-    RegisterSpellScript(spell_q12096_q12092_bark);
     new npc_torturer_lecraft();
-
     RegisterSpellScript(spell_dragonblight_corrosive_spit);
+    RegisterSpellScript(spell_handover_reins);
+    RegisterSpellScript(spell_dragonblight_flame_fury);
+    RegisterSpellScript(spell_dragonblight_devour_ghoul);
+    RegisterSpellScript(spell_dragonblight_devour_ghoul_periodic);
+    RegisterSpellScript(spell_alystros_lapsing_dream_aura);
 }

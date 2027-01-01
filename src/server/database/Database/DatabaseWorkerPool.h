@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -21,6 +21,7 @@
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
 #include "StringFormat.h"
+#include "SynchConnectionWaiter.h"
 #include <array>
 #include <vector>
 
@@ -215,6 +216,12 @@ public:
 
     [[nodiscard]] std::size_t QueueSize() const;
 
+    //! Test-only: initializes prepared statement parameter capacities without opening a DB connection.
+    void InitPreparedStatementSizesForTest(std::size_t count, uint8 paramCapacity = 32);
+
+    //! Test-only: pops and returns the next queued operation (caller owns and must delete it), or nullptr if empty.
+    [[nodiscard]] SQLOperation* PopQueuedOperationForTest();
+
 private:
     uint32 OpenConnections(InternalIndex type, uint8 numConnections);
 
@@ -223,14 +230,16 @@ private:
     void Enqueue(SQLOperation* op);
 
     //! Gets a free connection in the synchronous connection pool.
-    //! Caller MUST call t->Unlock() after touching the MySQL context to prevent deadlocks.
+    //! Caller MUST call ReleaseConnection() after touching the MySQL context to prevent deadlocks.
     T* GetFreeConnection();
+    void ReleaseConnection(T* connection);
 
     [[nodiscard]] std::string_view GetDatabaseName() const;
 
     //! Queue shared by async worker threads.
     std::unique_ptr<ProducerConsumerQueue<SQLOperation*>> _queue;
     std::array<std::vector<std::unique_ptr<T>>, IDX_SIZE> _connections;
+    SynchConnectionWaiter _synchConnectionWaiter;
     std::unique_ptr<MySQLConnectionInfo> _connectionInfo;
     std::vector<uint8> _preparedStatementSize;
     uint8 _async_threads, _synch_threads;

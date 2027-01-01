@@ -1,0 +1,113 @@
+-- MySQL dump 10.13  Distrib 8.4.3, for Win64 (x86_64)
+--
+-- Host: localhost    Database: acore_world
+-- ------------------------------------------------------
+-- Server version	8.4.3
+
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
+/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
+/*!50503 SET NAMES utf8mb4 */;
+/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
+/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
+
+--
+-- Table structure for table `spawn_group`
+--
+
+DROP TABLE IF EXISTS `spawn_group`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `spawn_group` (
+  `groupId` int unsigned NOT NULL,
+  `spawnType` tinyint unsigned NOT NULL,
+  `spawnId` int unsigned NOT NULL,
+  `chance` float NOT NULL DEFAULT '0' COMMENT 'Percent chance the member spawns, 0 = always',
+  PRIMARY KEY (`groupId`,`spawnType`,`spawnId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Dumping data for table `spawn_group`
+--
+
+LOCK TABLES `spawn_group` WRITE;
+/*!40000 ALTER TABLE `spawn_group` DISABLE KEYS */;
+INSERT INTO `spawn_group` VALUES
+(1,0,96966,0),
+(1,0,135823,0),
+(1,0,153154,0),
+(1,0,153155,0),
+(1,0,153156,0),
+(1,0,153157,0),
+(1,0,300000,0),
+(1,0,1955080,0),
+(100,0,52417,0),
+(100,0,52418,0),
+(100,0,52419,0),
+(100,0,52420,0),
+(100,0,52421,0),
+(100,0,52422,0),
+(100,0,52423,0),
+(100,0,52424,0),
+(100,0,52425,0),
+(100,0,52426,0),
+(101,0,52427,0),
+(101,0,52428,0),
+(101,0,52429,0),
+(101,0,52430,0),
+(101,0,52431,0),
+(101,0,52432,0),
+(101,0,52433,0),
+(101,0,52434,0),
+(101,0,52435,0),
+(102,0,52437,0),
+(102,0,52438,0),
+(102,0,52439,0),
+(102,0,52440,0),
+(102,0,52441,0),
+(102,0,52442,0),
+(102,0,52443,0),
+(102,0,52444,0),
+(102,0,52445,0),
+(102,0,52446,0),
+(103,0,52447,0),
+(103,0,52448,0),
+(103,0,52449,0),
+(103,0,52450,0),
+(103,0,52451,0),
+(103,0,52452,0),
+(103,0,52453,0),
+(103,0,52454,0),
+(103,0,52455,0),
+(104,0,128902,0),
+(104,0,128903,0),
+(104,0,128904,0),
+(104,0,128905,0),
+(104,0,128906,0),
+(104,0,128907,0),
+(104,0,128908,0),
+(104,0,128909,0),
+(104,0,128921,0),
+(105,0,86963,0),
+(105,0,86964,50),
+(105,0,86965,0),
+(105,0,86966,0),
+(106,0,74518,0),
+(106,0,74519,0),
+(106,0,74520,0),
+(106,0,74521,0);
+/*!40000 ALTER TABLE `spawn_group` ENABLE KEYS */;
+UNLOCK TABLES;
+
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
+/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
+/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
+/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
+/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+
+-- Dump completed on 2026-12-27  1:38:53

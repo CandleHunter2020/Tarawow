@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -27,10 +27,13 @@
 #include "Log.h"
 #include "RealmList.h"
 #include "SecretMgr.h"
-#include "StringConvert.h"
 #include "TOTP.h"
 #include "Util.h"
+#include <algorithm>
 #include <boost/lexical_cast.hpp>
+#include <cctype>
+#include <chrono>
+#include <string_view>
 
 using boost::asio::ip::tcp;
 
@@ -114,7 +117,7 @@ static_assert(sizeof(sAuthReconnectProof_C) == (1 + 16 + 20 + 20 + 1));
 
 std::array<uint8, 16> VersionChallenge = { { 0xBA, 0xA3, 0x1E, 0x99, 0xA0, 0x0B, 0x21, 0x57, 0xFC, 0x37, 0x3F, 0xB3, 0x69, 0xCD, 0xD2, 0xF1 } };
 
-#define MAX_ACCEPTED_CHALLENGE_SIZE (sizeof(AUTH_LOGON_CHALLENGE_C) + 16)
+#define MAX_ACCEPTED_CHALLENGE_SIZE (sizeof(AUTH_LOGON_CHALLENGE_C) + 255)
 
 #define AUTH_LOGON_CHALLENGE_INITIAL_SIZE 4
 #define REALM_LIST_PACKET_SIZE 5
@@ -136,13 +139,13 @@ std::unordered_map<uint8, AuthHandler> const Handlers = AuthSession::InitHandler
 
 void AccountInfo::LoadResult(Field* fields)
 {
-    //          0        1          2           3             4             5
-    // SELECT a.id, a.username, a.locked, a.lock_country, a.last_ip, a.failed_logins,
-    //                                 6                                        7
+    //          0        1          2           3             4         5            6
+    // SELECT a.id, a.username, a.locked, a.lock_country, a.last_ip, a.Flags, a.failed_logins,
+    //                                 7                                        8
     // ab.unbandate > UNIX_TIMESTAMP() OR ab.unbandate = ab.bandate, ab.unbandate = ab.bandate,
-    //                                 8                                             9
+    //                                 9                                             10
     // ipb.unbandate > UNIX_TIMESTAMP() OR ipb.unbandate = ipb.bandate, ipb.unbandate = ipb.bandate,
-    //      10
+    //      11
     // aa.gmlevel (, more query-specific fields)
     // FROM account a LEFT JOIN account_access aa ON a.id = aa.id LEFT JOIN account_banned ab ON ab.id = a.id AND ab.active = 1 LEFT JOIN ip_banned ipb ON ipb.ip = ? WHERE a.username = ?
 
@@ -151,10 +154,11 @@ void AccountInfo::LoadResult(Field* fields)
     IsLockedToIP = fields[2].Get<bool>();
     LockCountry = fields[3].Get<std::string>();
     LastIP = fields[4].Get<std::string>();
-    FailedLogins = fields[5].Get<uint32>();
-    IsBanned = fields[6].Get<bool>() || fields[8].Get<bool>();
-    IsPermanentlyBanned = fields[7].Get<bool>() || fields[9].Get<bool>();
-    SecurityLevel = static_cast<AccountTypes>(fields[10].Get<uint8>()) > SEC_CONSOLE ? SEC_CONSOLE : static_cast<AccountTypes>(fields[10].Get<uint8>());
+    Flags = fields[5].Get<uint32>();
+    FailedLogins = fields[6].Get<uint32>();
+    IsBanned = fields[7].Get<bool>() || fields[9].Get<bool>();
+    IsPermanentlyBanned = fields[8].Get<bool>() || fields[10].Get<bool>();
+    SecurityLevel = static_cast<AccountTypes>(fields[11].Get<uint8>()) > SEC_CONSOLE ? SEC_CONSOLE : static_cast<AccountTypes>(fields[11].Get<uint8>());
 
     // Use our own uppercasing of the account name instead of using UPPER() in mysql query
     // This is how the account was created in the first place and changing it now would result in breaking
@@ -162,8 +166,11 @@ void AccountInfo::LoadResult(Field* fields)
     Utf8ToUpperOnlyLatin(Login);
 }
 
-AuthSession::AuthSession(tcp::socket&& socket) :
-    Socket(std::move(socket)), _status(STATUS_CHALLENGE), _build(0), _expversion(0) { }
+AuthSession::AuthSession(IoContextTcpSocket&& socket) :
+    Socket(std::move(socket)), _status(STATUS_CHALLENGE), _build(0), _expversion(0)
+{
+    SetPreAuthTimeout(std::chrono::seconds(DEFAULT_PRE_AUTH_TIMEOUT));
+}
 
 void AuthSession::Start()
 {
@@ -183,6 +190,16 @@ bool AuthSession::Update()
 
     _queryProcessor.ProcessReadyCallbacks();
 
+    if (!IsAuthed() && IsPreAuthTimedOut())
+    {
+        LOG_DEBUG("server.authserver",
+            "AuthSession::Update: closing unauthenticated connection {}:{} after pre-auth timeout.",
+            GetRemoteIpAddress().to_string(), GetRemotePort());
+        CloseSocket();
+        Cancel();
+        return false;
+    }
+
     return true;
 }
 
@@ -191,14 +208,12 @@ void AuthSession::CheckIpCallback(PreparedQueryResult result)
     if (result)
     {
         bool banned = false;
+        bool permanentlyBanned = false;
 
         for (auto const& fields : *result)
         {
-            if (fields[0].Get<uint64>() != 0)
-            {
-                banned = true;
-                break;
-            }
+            banned |= fields[0].Get<uint64>() != 0;
+            permanentlyBanned |= fields[1].Get<uint64>() != 0;
         }
 
         if (banned)
@@ -206,19 +221,30 @@ void AuthSession::CheckIpCallback(PreparedQueryResult result)
             ByteBuffer pkt;
             pkt << uint8(AUTH_LOGON_CHALLENGE);
             pkt << uint8(0x00);
-            pkt << uint8(WOW_FAIL_BANNED);
+            pkt << uint8(permanentlyBanned ? WOW_FAIL_BANNED : WOW_FAIL_SUSPENDED);
             SendPacket(pkt);
             LOG_DEBUG("session", "[AuthSession::CheckIpCallback] Banned ip '{}:{}' tries to login!", GetRemoteIpAddress().to_string(), GetRemotePort());
-            return;
+            _isRefused = true;
         }
     }
 
     AsyncRead();
 }
 
-void AuthSession::ReadHandler()
+SocketReadCallbackResult AuthSession::ReadHandler()
 {
     MessageBuffer& packet = GetReadBuffer();
+
+    // The client closes the connection. When the server does it, the client shows that instead of the reason
+    if (_isRefused)
+    {
+        // Not more than the challenge the client sent before it got the answer
+        if (packet.GetActiveSize() <= MAX_ACCEPTED_CHALLENGE_SIZE)
+            return SocketReadCallbackResult::KeepReading;
+
+        CloseSocket();
+        return SocketReadCallbackResult::Stop;
+    }
 
     while (packet.GetActiveSize())
     {
@@ -226,15 +252,14 @@ void AuthSession::ReadHandler()
         auto itr = Handlers.find(cmd);
         if (itr == Handlers.end())
         {
-            // well we dont handle this, lets just ignore it
-            packet.Reset();
-            break;
+            CloseSocket();
+            return SocketReadCallbackResult::Stop;
         }
 
         if (_status != itr->second.status)
         {
             CloseSocket();
-            return;
+            return SocketReadCallbackResult::Stop;
         }
 
         uint16 size = uint16(itr->second.packetSize);
@@ -248,7 +273,19 @@ void AuthSession::ReadHandler()
             if (size > MAX_ACCEPTED_CHALLENGE_SIZE)
             {
                 CloseSocket();
-                return;
+                return SocketReadCallbackResult::Stop;
+            }
+        }
+        else if (cmd == AUTH_LOGON_PROOF)
+        {
+            sAuthLogonProof_C const* logonProof = reinterpret_cast<sAuthLogonProof_C const*>(packet.GetReadPointer());
+            if (logonProof->securityFlags & 0x04)
+            {
+                if (packet.GetActiveSize() < size + sizeof(uint8))
+                    break;
+
+                uint8 tokenSize = *(packet.GetReadPointer() + size);
+                size += uint16(sizeof(tokenSize)) + tokenSize;
             }
         }
 
@@ -258,13 +295,13 @@ void AuthSession::ReadHandler()
         if (!(*this.*itr->second.handler)())
         {
             CloseSocket();
-            return;
+            return SocketReadCallbackResult::Stop;
         }
 
         packet.ReadCompleted(size);
     }
 
-    AsyncRead();
+    return SocketReadCallbackResult::KeepReading;
 }
 
 void AuthSession::SendPacket(ByteBuffer& packet)
@@ -304,6 +341,11 @@ bool AuthSession::HandleLogonChallenge()
     _localizationName.resize(4);
     for (int i = 0; i < 4; ++i)
         _localizationName[i] = challenge->country[4 - i - 1];
+
+    // Written to account.locale in the same update as the session key: non-text bytes would fail the login
+    auto isLetter = [](unsigned char c) { return std::isalpha(c); };
+    if (!std::all_of(_localizationName.begin(), _localizationName.end(), isLetter))
+        _localizationName = localeNames[DEFAULT_LOCALE];
 
     // Get the account details from the account table
     LoginDatabasePreparedStatement* stmt = LoginDatabase.GetPreparedStatement(LOGIN_SEL_LOGONCHALLENGE);
@@ -387,10 +429,10 @@ void AuthSession::LogonChallengeCallback(PreparedQueryResult result)
     uint8 securityFlags = 0;
 
     // Check if a TOTP token is needed
-    if (!fields[11].IsNull())
+    if (!fields[12].IsNull())
     {
         securityFlags = 4;
-        _totpSecret = fields[11].Get<Binary>();
+        _totpSecret = fields[12].Get<Binary>();
 
         if (auto const& secret = sSecretMgr->GetSecret(SECRET_TOTP_MASTER_KEY))
         {
@@ -406,8 +448,8 @@ void AuthSession::LogonChallengeCallback(PreparedQueryResult result)
     }
 
     _srp6.emplace(_accountInfo.Login,
-        fields[12].Get<Binary, Acore::Crypto::SRP6::SALT_LENGTH>(),
-        fields[13].Get<Binary, Acore::Crypto::SRP6::VERIFIER_LENGTH>());
+        fields[13].Get<Binary, Acore::Crypto::SRP6::SALT_LENGTH>(),
+        fields[14].Get<Binary, Acore::Crypto::SRP6::VERIFIER_LENGTH>());
 
     // Fill the response packet with the result
     if (AuthHelper::IsAcceptedClientBuild(_build))
@@ -441,8 +483,8 @@ void AuthSession::LogonChallengeCallback(PreparedQueryResult result)
         if (securityFlags & 0x04)               // Security token input
             pkt << uint8(1);
 
-        LOG_DEBUG("server.authserver", "'{}:{}' [AuthChallenge] account {} is using '{}' locale ({})",
-            ipAddress, port, _accountInfo.Login, _localizationName, GetLocaleByName(_localizationName));
+        LOG_DEBUG("server.authserver", "'{}:{}' [AuthChallenge] account {} is using '{}' locale",
+            ipAddress, port, _accountInfo.Login, _localizationName);
 
         _status = STATUS_LOGON_PROOF;
     }
@@ -478,12 +520,11 @@ bool AuthSession::HandleLogonProof()
         bool sentToken = (logonProof->securityFlags & 0x04);
         if (sentToken && _totpSecret)
         {
-            uint8 size = *(GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C));
-            std::string token(reinterpret_cast<char*>(GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C) + sizeof(size)), size);
-            GetReadBuffer().ReadCompleted(sizeof(size) + size);
+            uint8 const* tokenData = GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C);
+            uint8 size = *tokenData;
+            std::string_view token(reinterpret_cast<char const*>(tokenData + sizeof(size)), size);
 
-            uint32 incomingToken = *Acore::StringTo<uint32>(token);
-            tokenSuccess = Acore::Crypto::TOTP::ValidateToken(*_totpSecret, incomingToken);
+            tokenSuccess = Acore::Crypto::TOTP::ValidateToken(*_totpSecret, token);
             memset(_totpSecret->data(), 0, _totpSecret->size());
         }
         else if (!sentToken && !_totpSecret)
@@ -517,42 +558,42 @@ bool AuthSession::HandleLogonProof()
         LoginDatabasePreparedStatement* stmt = LoginDatabase.GetPreparedStatement(LOGIN_UPD_LOGONPROOF);
         stmt->SetData(0, _sessionKey);
         stmt->SetData(1, address);
-        stmt->SetData(2, GetLocaleByName(_localizationName));
+        stmt->SetData(2, _localizationName);
         stmt->SetData(3, _os);
         stmt->SetData(4, _accountInfo.Login);
-        LoginDatabase.DirectExecute(stmt);
-
-        // Finish SRP6 and send the final result to the client
-        Acore::Crypto::SHA1::Digest M2 = Acore::Crypto::SRP6::GetSessionVerifier(logonProof->A, logonProof->clientM, _sessionKey);
-
-        ByteBuffer packet;
-        if (_expversion & POST_BC_EXP_FLAG)                 // 2.x and 3.x clients
+        _queryProcessor.AddCallback(LoginDatabase.AsyncQuery(stmt)
+            .WithPreparedCallback([this, M2 = Acore::Crypto::SRP6::GetSessionVerifier(logonProof->A, logonProof->clientM, _sessionKey)](PreparedQueryResult const&)
         {
-            sAuthLogonProof_S proof;
-            proof.M2 = M2;
-            proof.cmd = AUTH_LOGON_PROOF;
-            proof.error = 0;
-            proof.AccountFlags = 0x00800000;    // 0x01 = GM, 0x08 = Trial, 0x00800000 = Pro pass (arena tournament)
-            proof.SurveyId = 0;
-            proof.LoginFlags = 0;               // 0x1 = has account message
+            // Finish SRP6 and send the final result to the client
+            ByteBuffer packet;
+            if (_expversion & POST_BC_EXP_FLAG)                 // 2.x and 3.x clients
+            {
+                sAuthLogonProof_S proof;
+                proof.M2 = M2;
+                proof.cmd = AUTH_LOGON_PROOF;
+                proof.error = 0;
+                proof.AccountFlags = _accountInfo.Flags;
+                proof.SurveyId = 0;
+                proof.LoginFlags = 0;               // 0x1 = has account message
 
-            packet.resize(sizeof(proof));
-            std::memcpy(packet.contents(), &proof, sizeof(proof));
-        }
-        else
-        {
-            sAuthLogonProof_S_Old proof;
-            proof.M2 = M2;
-            proof.cmd = AUTH_LOGON_PROOF;
-            proof.error = 0;
-            proof.unk2 = 0x00;
+                packet.resize(sizeof(proof));
+                std::memcpy(packet.contents(), &proof, sizeof(proof));
+            }
+            else
+            {
+                sAuthLogonProof_S_Old proof;
+                proof.M2 = M2;
+                proof.cmd = AUTH_LOGON_PROOF;
+                proof.error = 0;
+                proof.unk2 = 0x00;
 
-            packet.resize(sizeof(proof));
-            std::memcpy(packet.contents(), &proof, sizeof(proof));
-        }
+                packet.resize(sizeof(proof));
+                std::memcpy(packet.contents(), &proof, sizeof(proof));
+            }
 
-        SendPacket(packet);
-        _status = STATUS_AUTHED;
+            SendPacket(packet);
+            _status = STATUS_AUTHED;
+        }));
     }
     else
     {
@@ -661,13 +702,15 @@ void AuthSession::ReconnectChallengeCallback(PreparedQueryResult result)
     {
         pkt << uint8(WOW_FAIL_UNKNOWN_ACCOUNT);
         SendPacket(pkt);
+        // The client waits for a full reply, only the end of the connection stops it
+        DelayedCloseSocket();
         return;
     }
 
     Field* fields = result->Fetch();
 
     _accountInfo.LoadResult(fields);
-    _sessionKey = fields[11].Get<Binary, SESSION_KEY_LENGTH>();
+    _sessionKey = fields[12].Get<Binary, SESSION_KEY_LENGTH>();
     Acore::Crypto::GetRandomBytes(_reconnectProof);
     _status = STATUS_RECONNECT_PROOF;
 

@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -25,7 +25,10 @@
 #include "ScriptMgr.h"
 #include "World.h"
 #include "WorldSession.h"
-//#include "WorldStatePackets.h"
+#include "WorldSessionMgr.h"
+#include "WorldStateDefines.h"
+#include "WorldStatePackets.h"
+#include <algorithm>
 
 void ArenaScore::AppendToPacket(WorldPacket& data)
 {
@@ -46,12 +49,8 @@ void ArenaScore::BuildObjectivesBlock(WorldPacket& data)
 
 void ArenaTeamScore::BuildRatingInfoBlock(WorldPacket& data)
 {
-    uint32 ratingLost = std::abs(std::min(RatingChange, 0));
-    uint32 ratingWon = std::max(RatingChange, 0);
-
-    // should be old rating, new rating, and client will calculate rating change itself
-    data << uint32(ratingLost);
-    data << uint32(ratingWon);
+    data << uint32(PreMatchRating);
+    data << uint32(PostMatchRating);
     data << uint32(MatchmakerRating);
 }
 
@@ -146,16 +145,17 @@ void Arena::RemovePlayer(Player* /*player*/)
     CheckWinConditions();
 }
 
-void Arena::FillInitialWorldStates(WorldPacket& data)
+void Arena::FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet)
 {
-    data << uint32(ARENA_WORLD_STATE_ALIVE_PLAYERS_GREEN) << uint32(GetAlivePlayersCountByTeam(TEAM_HORDE));
-    data << uint32(ARENA_WORLD_STATE_ALIVE_PLAYERS_GOLD) << uint32(GetAlivePlayersCountByTeam(TEAM_ALLIANCE));
+    packet.Worldstates.reserve(2);
+    packet.Worldstates.emplace_back(WORLD_STATE_ARENA_ALIVE_PLAYERS_GREEN, GetAlivePlayersCountByTeam(TEAM_HORDE));
+    packet.Worldstates.emplace_back(WORLD_STATE_ARENA_ALIVE_PLAYERS_GOLD, GetAlivePlayersCountByTeam(TEAM_ALLIANCE));
 }
 
 void Arena::UpdateArenaWorldState()
 {
-    UpdateWorldState(ARENA_WORLD_STATE_ALIVE_PLAYERS_GREEN, GetAlivePlayersCountByTeam(TEAM_HORDE));
-    UpdateWorldState(ARENA_WORLD_STATE_ALIVE_PLAYERS_GOLD, GetAlivePlayersCountByTeam(TEAM_ALLIANCE));
+    UpdateWorldState(WORLD_STATE_ARENA_ALIVE_PLAYERS_GREEN, GetAlivePlayersCountByTeam(TEAM_HORDE));
+    UpdateWorldState(WORLD_STATE_ARENA_ALIVE_PLAYERS_GOLD, GetAlivePlayersCountByTeam(TEAM_ALLIANCE));
 }
 
 void Arena::HandleKillPlayer(Player* player, Player* killer)
@@ -217,22 +217,27 @@ void Arena::EndBattleground(TeamId winnerTeamId)
         int32  winnerChange = 0;
         int32  winnerMatchmakerChange = 0;
 
-        ArenaTeam* winnerArenaTeam = sArenaTeamMgr->GetArenaTeamById(GetArenaTeamIdForTeam(winnerTeamId == TEAM_NEUTRAL ? TEAM_HORDE : winnerTeamId));
-        ArenaTeam* loserArenaTeam  = sArenaTeamMgr->GetArenaTeamById(GetArenaTeamIdForTeam(winnerTeamId == TEAM_NEUTRAL ? TEAM_ALLIANCE : GetOtherTeamId(winnerTeamId)));
+        uint32 winnerArenaTeamId = GetArenaTeamIdForTeam(winnerTeamId == TEAM_NEUTRAL ? TEAM_HORDE : winnerTeamId);
+        uint32 loserArenaTeamId  = GetArenaTeamIdForTeam(winnerTeamId == TEAM_NEUTRAL ? TEAM_ALLIANCE : GetOtherTeamId(winnerTeamId));
+
+        // Either team can be null: it may have been disbanded since the match was made.
+        // The match is then unrated for the remaining team, as there is no opponent to rate it against.
+        ArenaTeam* winnerArenaTeam = sArenaTeamMgr->GetArenaTeamById(winnerArenaTeamId);
+        ArenaTeam* loserArenaTeam  = sArenaTeamMgr->GetArenaTeamById(loserArenaTeamId);
 
         auto SaveArenaLogs = [&]()
         {
             // pussywizard: arena logs in database
             uint32 fightId = sArenaTeamMgr->GetNextArenaLogId();
-            uint32 currOnline = sWorld->GetActiveSessionCount();
+            uint32 currOnline = sWorldSessionMgr->GetActiveSessionCount();
 
             CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
             CharacterDatabasePreparedStatement* stmt2 = CharacterDatabase.GetPreparedStatement(CHAR_INS_ARENA_LOG_FIGHT);
             stmt2->SetData(0, fightId);
             stmt2->SetData(1, GetArenaType());
             stmt2->SetData(2, ((GetStartTime() <= startDelay ? 0 : GetStartTime() - startDelay) / 1000));
-            stmt2->SetData(3, winnerArenaTeam->GetId());
-            stmt2->SetData(4, loserArenaTeam->GetId());
+            stmt2->SetData(3, winnerArenaTeamId);
+            stmt2->SetData(4, loserArenaTeamId);
             stmt2->SetData(5, (uint16)winnerTeamRating);
             stmt2->SetData(6, (uint16)winnerMatchmakerRating);
             stmt2->SetData(7, (int16)winnerChange);
@@ -243,9 +248,13 @@ void Arena::EndBattleground(TeamId winnerTeamId)
             trans->Append(stmt2);
 
             uint8 memberId = 0;
-            for (auto const& [playerGuid, arenaLogEntryData] : ArenaLogEntries)
+            for (auto& [playerGuid, arenaLogEntryData] : ArenaLogEntries)
             {
                 auto const& score = PlayerScores.find(playerGuid.GetCounter());
+                // Update stats from PlayerScores if player is still in arena
+                if (score != PlayerScores.end())
+                    arenaLogEntryData.SaveStats(score->second->GetDamageDone(), score->second->GetHealingDone(), score->second->GetKillingBlows());
+
                 stmt2 = CharacterDatabase.GetPreparedStatement(CHAR_INS_ARENA_LOG_MEMBERSTATS);
                 stmt2->SetData(0, fightId);
                 stmt2->SetData(1, ++memberId);
@@ -253,19 +262,10 @@ void Arena::EndBattleground(TeamId winnerTeamId)
                 stmt2->SetData(3, arenaLogEntryData.Guid);
                 stmt2->SetData(4, arenaLogEntryData.ArenaTeamId);
                 stmt2->SetData(5, arenaLogEntryData.Acc);
-                stmt2->SetData(6, arenaLogEntryData.IP);
-                if (score != PlayerScores.end())
-                {
-                    stmt2->SetData(7, score->second->GetDamageDone());
-                    stmt2->SetData(8, score->second->GetHealingDone());
-                    stmt2->SetData(9, score->second->GetKillingBlows());
-                }
-                else
-                {
-                    stmt2->SetData(7, 0);
-                    stmt2->SetData(8, 0);
-                    stmt2->SetData(9, 0);
-                }
+                stmt2->SetData(6, WorldSession::GetLoggableAddress(arenaLogEntryData.IP));
+                stmt2->SetData(7, arenaLogEntryData.DamageDone);
+                stmt2->SetData(8, arenaLogEntryData.HealingDone);
+                stmt2->SetData(9, arenaLogEntryData.KillingBlows);
                 trans->Append(stmt2);
             }
 
@@ -274,13 +274,13 @@ void Arena::EndBattleground(TeamId winnerTeamId)
 
         if (winnerArenaTeam && loserArenaTeam && winnerArenaTeam != loserArenaTeam)
         {
-            loserTeamRating = loserArenaTeam->GetRating();
-            loserMatchmakerRating = GetArenaMatchmakerRating(GetOtherTeamId(winnerTeamId));
-            winnerTeamRating = winnerArenaTeam->GetRating();
-            winnerMatchmakerRating = GetArenaMatchmakerRating(winnerTeamId);
-
             if (winnerTeamId != TEAM_NEUTRAL)
             {
+                loserTeamRating = loserArenaTeam->GetRating();
+                loserMatchmakerRating = GetArenaMatchmakerRating(GetOtherTeamId(winnerTeamId));
+                winnerTeamRating = winnerArenaTeam->GetRating();
+                winnerMatchmakerRating = GetArenaMatchmakerRating(winnerTeamId);
+
                 winnerMatchmakerChange = bValidArena ? winnerArenaTeam->WonAgainst(winnerMatchmakerRating, loserMatchmakerRating, winnerChange, GetBgMap()) : 0;
                 loserMatchmakerChange = loserArenaTeam->LostAgainst(loserMatchmakerRating, winnerMatchmakerRating, loserChange, GetBgMap());
 
@@ -298,8 +298,13 @@ void Arena::EndBattleground(TeamId winnerTeamId)
                 uint8 winnerTeam = winnerTeamId == TEAM_ALLIANCE ? PVP_TEAM_ALLIANCE : PVP_TEAM_HORDE;
                 uint8 loserTeam = winnerTeamId == TEAM_ALLIANCE ? PVP_TEAM_HORDE : PVP_TEAM_ALLIANCE;
 
-                _arenaTeamScores[winnerTeam].Assign(winnerChange, winnerMatchmakerRating, winnerArenaTeam->GetName());
-                _arenaTeamScores[loserTeam].Assign(loserChange, loserMatchmakerRating, loserArenaTeam->GetName());
+                uint32 winnerPostMatchRating = std::max<int32>(0, int32(winnerTeamRating) + winnerChange);
+                uint32 loserPostMatchRating = std::max<int32>(0, int32(loserTeamRating) + loserChange);
+
+                _arenaTeamScores[winnerTeam].Assign(winnerTeamRating, winnerPostMatchRating,
+                    winnerMatchmakerRating, winnerArenaTeam->GetName());
+                _arenaTeamScores[loserTeam].Assign(loserTeamRating, loserPostMatchRating,
+                    loserMatchmakerRating, loserArenaTeam->GetName());
 
                 LOG_DEBUG("bg.arena", "Arena match Type: {} for Team1Id: {} - Team2Id: {} ended. WinnerTeamId: {}. Winner rating: +{}, Loser rating: {}",
                     GetArenaType(), GetArenaTeamIdForTeam(TEAM_ALLIANCE), GetArenaTeamIdForTeam(TEAM_HORDE), winnerArenaTeam->GetId(), winnerChange, loserChange);
@@ -318,12 +323,18 @@ void Arena::EndBattleground(TeamId winnerTeamId)
                 winnerChange = ARENA_TIMELIMIT_POINTS_LOSS;
                 loserChange = ARENA_TIMELIMIT_POINTS_LOSS;
 
-                _arenaTeamScores[PVP_TEAM_ALLIANCE].Assign(ARENA_TIMELIMIT_POINTS_LOSS, winnerMatchmakerRating, winnerArenaTeam->GetName());
-                _arenaTeamScores[PVP_TEAM_HORDE].Assign(ARENA_TIMELIMIT_POINTS_LOSS, loserMatchmakerRating, loserArenaTeam->GetName());
-
                 winnerArenaTeam->FinishGame(ARENA_TIMELIMIT_POINTS_LOSS, GetBgMap());
                 loserArenaTeam->FinishGame(ARENA_TIMELIMIT_POINTS_LOSS, GetBgMap());
+
+                _arenaTeamScores[PVP_TEAM_HORDE].Assign(winnerTeamRating, winnerArenaTeam->GetRating(),
+                    winnerMatchmakerRating, winnerArenaTeam->GetName());
+                _arenaTeamScores[PVP_TEAM_ALLIANCE].Assign(loserTeamRating, loserArenaTeam->GetRating(),
+                    loserMatchmakerRating, loserArenaTeam->GetName());
             }
+
+            // The rank was taken while the other team still had its old rating
+            if (winnerTeamId == TEAM_NEUTRAL || bValidArena)
+                winnerArenaTeam->UpdateRank();
         }
 
         SaveArenaLogs();
@@ -344,20 +355,25 @@ void Arena::EndBattleground(TeamId winnerTeamId)
                         // update achievement BEFORE personal rating update
                         uint32 rating = player->GetArenaPersonalRating(winnerArenaTeam->GetSlot());
                         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_RATED_ARENA, rating ? rating : 1);
-                        player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_ARENA, GetMapId());
+                        player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_ARENA, GetMapId(), 0, player);
 
                         // Last standing - Rated 5v5 arena & be solely alive player
                         if (GetArenaType() == ARENA_TYPE_5v5 && aliveWinners == 1 && player->IsAlive())
-                        {
                             player->CastSpell(player, SPELL_LAST_MAN_STANDING, true);
-                        }
 
-                        winnerArenaTeam->MemberWon(player, loserMatchmakerRating, winnerMatchmakerChange);
+                        if (sScriptMgr->OnBeforeArenaTeamMemberUpdate(winnerArenaTeam, player, true, loserMatchmakerRating, winnerMatchmakerChange))
+                            winnerArenaTeam->MemberWon(player, loserMatchmakerRating, winnerMatchmakerChange);
                     }
                 }
                 else
                 {
-                    loserArenaTeam->MemberLost(player, winnerMatchmakerRating, loserMatchmakerChange);
+                    bool isHordeDraw = winnerTeamId == TEAM_NEUTRAL && bgTeamId == TEAM_HORDE;
+                    ArenaTeam* losingTeam = isHordeDraw ? winnerArenaTeam : loserArenaTeam;
+                    uint32 opponentMMR = isHordeDraw ? loserMatchmakerRating : winnerMatchmakerRating;
+                    int32 mmrChange = isHordeDraw ? winnerMatchmakerChange : loserMatchmakerChange;
+
+                    if (sScriptMgr->OnBeforeArenaTeamMemberUpdate(losingTeam, player, false, opponentMMR, mmrChange))
+                        losingTeam->MemberLost(player, opponentMMR, mmrChange);
 
                     // Arena lost => reset the win_rated_arena having the "no_lose" condition
                     player->ResetAchievementCriteria(ACHIEVEMENT_CRITERIA_CONDITION_NO_LOSE, 0);
@@ -367,19 +383,24 @@ void Arena::EndBattleground(TeamId winnerTeamId)
             }
         }
 
-        // update previous opponents for arena queue
-        winnerArenaTeam->SetPreviousOpponents(loserArenaTeam->GetId());
-        loserArenaTeam->SetPreviousOpponents(winnerArenaTeam->GetId());
-
-        // save the stat changes
-        if (bValidArena)
+        // update previous opponents for arena queue and save the stat changes
+        if (winnerArenaTeam)
         {
-            winnerArenaTeam->SaveToDB();
-            winnerArenaTeam->NotifyStatsChanged();
+            winnerArenaTeam->SetPreviousOpponents(loserArenaTeamId);
+
+            if (bValidArena)
+            {
+                winnerArenaTeam->SaveToDB();
+                winnerArenaTeam->NotifyStatsChanged();
+            }
         }
 
-        loserArenaTeam->SaveToDB();
-        loserArenaTeam->NotifyStatsChanged();
+        if (loserArenaTeam)
+        {
+            loserArenaTeam->SetPreviousOpponents(winnerArenaTeamId);
+            loserArenaTeam->SaveToDB();
+            loserArenaTeam->NotifyStatsChanged();
+        }
     }
 
     // end battleground

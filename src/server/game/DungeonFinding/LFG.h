@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,10 +18,7 @@
 #ifndef _LFG_H
 #define _LFG_H
 
-#include "Common.h"
-#include "ObjectDefines.h"
 #include "ObjectGuid.h"
-#include "SharedDefines.h"
 #include "WorldPacket.h"
 #include <array>
 #include <map>
@@ -103,9 +100,16 @@ namespace lfg
         LFG_ANSWER_AGREE                             = 1
     };
 
+    enum LfgRandomDungeonIds : uint32
+    {
+        RANDOM_DUNGEON_NORMAL_TBC                    = 259,
+        RANDOM_DUNGEON_HEROIC_TBC                    = 260,
+        RANDOM_DUNGEON_NORMAL_WOTLK                  = 261,
+        RANDOM_DUNGEON_HEROIC_WOTLK                  = 262
+    };
+
     class Lfg5Guids;
 
-    typedef std::list<Lfg5Guids> Lfg5GuidsList;
     typedef std::set<uint32> LfgDungeonSet;
     typedef std::map<uint32, uint32> LfgLockMap;
     typedef std::map<ObjectGuid, LfgLockMap> LfgLockPartyMap;
@@ -136,6 +140,12 @@ namespace lfg
         {
             guids = x.guids;
             roles = x.roles ? (new LfgRolesMap(*(x.roles))) : nullptr;
+        }
+
+        Lfg5Guids(Lfg5Guids&& x) noexcept : guids(x.guids), roles(x.roles)
+        {
+            x.guids.fill(ObjectGuid::Empty);
+            x.roles = nullptr;
         }
 
         Lfg5Guids(Lfg5Guids const& x, bool /*copyRoles*/)
@@ -177,7 +187,7 @@ namespace lfg
             return 0;
         }
 
-        void insert(const ObjectGuid& g)
+        void insert(ObjectGuid const& g)
         {
             // avoid loops for performance
             if (!guids[0])
@@ -268,7 +278,7 @@ namespace lfg
             guids[4] = g;
         }
 
-        void force_insert_front(const ObjectGuid& g)
+        void force_insert_front(ObjectGuid const& g)
         {
             if (guids[3])
             {
@@ -289,7 +299,7 @@ namespace lfg
             guids[0] = g;
         }
 
-        void remove(const ObjectGuid& g)
+        void remove(ObjectGuid const& g)
         {
             // avoid loops for performance
             if (guids[0] == g)
@@ -422,12 +432,12 @@ namespace lfg
             }
         }
 
-        [[nodiscard]] bool hasGuid(const ObjectGuid& g) const
+        [[nodiscard]] bool hasGuid(ObjectGuid const& g) const
         {
             return g && (guids[0] == g || guids[1] == g || guids[2] == g || guids[3] == g || guids[4] == g);
         }
 
-        bool operator<(const Lfg5Guids& x) const
+        bool operator<(Lfg5Guids const& x) const
         {
             if (guids[0] <= x.guids[0])
             {
@@ -469,16 +479,33 @@ namespace lfg
             return false;
         }
 
-        bool operator==(const Lfg5Guids& x) const
+        bool operator==(Lfg5Guids const& x) const
         {
             return guids[0] == x.guids[0] && guids[1] == x.guids[1] && guids[2] == x.guids[2] && guids[3] == x.guids[3] && guids[4] == x.guids[4];
         }
 
-        void operator=(const Lfg5Guids& x)
+        Lfg5Guids& operator=(Lfg5Guids const& x)
         {
+            if (this == &x)
+                return *this;
+
             guids = x.guids;
             delete roles;
             roles = x.roles ? (new LfgRolesMap(*(x.roles))) : nullptr;
+            return *this;
+        }
+
+        Lfg5Guids& operator=(Lfg5Guids&& x) noexcept
+        {
+            if (this == &x)
+                return *this;
+
+            guids = x.guids;
+            delete roles;
+            roles = x.roles;
+            x.guids.fill(ObjectGuid::Empty);
+            x.roles = nullptr;
+            return *this;
         }
 
         [[nodiscard]] std::string toString() const // for debugging

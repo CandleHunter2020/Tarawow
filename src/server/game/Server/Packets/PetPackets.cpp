@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,6 +16,7 @@
  */
 
 #include "PetPackets.h"
+#include "PetDefines.h"
 
 void WorldPackets::Pet::DismissCritter::Read()
 {
@@ -48,5 +49,48 @@ WorldPacket const* WorldPackets::Pet::PetLearnedSpell::Write()
 WorldPacket const* WorldPackets::Pet::PetUnlearnedSpell::Write()
 {
     _worldPacket << uint32(SpellID);
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Pet::PetMode::Write()
+{
+    _worldPacket << PetGUID;
+    _worldPacket << uint8(ReactState);
+    _worldPacket << uint8(CommandState);
+    _worldPacket << uint16(Flags);
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Pet::PetActionFeedback::Write()
+{
+    _worldPacket << uint8(Response);
+    if (Response == FEEDBACK_NOTHING_TO_ATT || Response == FEEDBACK_CANT_ATT_TARGET)
+        _worldPacket << uint32(SpellID);
+
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Pet::PetActionSound::Write()
+{
+    _worldPacket << UnitGUID;
+    _worldPacket << int32(Action);
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Pet::PetDismissSound::Write()
+{
+    _worldPacket << int32(ModelId);
+    _worldPacket << float(ModelPosition.x);
+    _worldPacket << float(ModelPosition.y);
+    _worldPacket << float(ModelPosition.z);
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Pet::PetGUIDs::Write()
+{
+    _worldPacket << uint32(GUIDs.size());
+    for (ObjectGuid const& guid : GUIDs)
+        _worldPacket << guid;
+
     return &_worldPacket;
 }

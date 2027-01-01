@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,17 +18,22 @@
 #ifndef AZEROTHCORE_GUILD_H
 #define AZEROTHCORE_GUILD_H
 
+#include "DatabaseEnv.h"
 #include "Item.h"
-#include "ObjectMgr.h"
+#include "ObjectAccessor.h"
 #include "Optional.h"
-#include "Player.h"
-#include "World.h"
-#include "WorldPacket.h"
+#include "PlayerDefines.h"
+#include <array>
+#include <list>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 class Item;
+class Player;
+class WorldSession;
 
 namespace WorldPackets
 {
@@ -182,7 +187,8 @@ enum PetitionSigns
     PETITION_SIGN_ALREADY_SIGNED        = 1,
     PETITION_SIGN_ALREADY_IN_GUILD      = 2,
     PETITION_SIGN_CANT_SIGN_OWN         = 3,
-    PETITION_SIGN_NOT_SERVER            = 4
+    PETITION_SIGN_NOT_SERVER            = 5,
+    PETITION_SIGN_FULL                  = 8
 };
 
 enum GuildBankRights
@@ -241,24 +247,29 @@ enum GuildMemberFlags
 class EmblemInfo
 {
 public:
-    EmblemInfo() : m_style(0), m_color(0), m_borderStyle(0), m_borderColor(0), m_backgroundColor(0) { }
+    explicit EmblemInfo(int32 style = -1, int32 color = -1, int32 borderStyle = -1, int32 borderColor = -1,
+        int32 backgroundColor = -1) :
+        m_style(style), m_color(color), m_borderStyle(borderStyle), m_borderColor(borderColor),
+        m_backgroundColor(backgroundColor) { }
 
     void LoadFromDB(Field* fields);
     void SaveToDB(uint32 guildId) const;
     void ReadPacket(WorldPackets::Guild::SaveGuildEmblem& packet);
 
-    uint32 GetStyle() const { return m_style; }
-    uint32 GetColor() const { return m_color; }
-    uint32 GetBorderStyle() const { return m_borderStyle; }
-    uint32 GetBorderColor() const { return m_borderColor; }
-    uint32 GetBackgroundColor() const { return m_backgroundColor; }
+    int32 GetStyle() const { return m_style; }
+    int32 GetColor() const { return m_color; }
+    int32 GetBorderStyle() const { return m_borderStyle; }
+    int32 GetBorderColor() const { return m_borderColor; }
+    int32 GetBackgroundColor() const { return m_backgroundColor; }
+
+    bool ValidateEmblemColors() const;
 
 private:
-    uint32 m_style;
-    uint32 m_color;
-    uint32 m_borderStyle;
-    uint32 m_borderColor;
-    uint32 m_backgroundColor;
+    int32 m_style;
+    int32 m_color;
+    int32 m_borderStyle;
+    int32 m_borderColor;
+    int32 m_backgroundColor;
 };
 
 // Structure for storing guild bank rights and remaining slots together.
@@ -304,15 +315,18 @@ public: // pussywizard: public class Member
             m_zoneId(0),
             m_level(0),
             m_class(0),
+            m_gender(0),
             m_flags(GUILDMEMBER_STATUS_NONE),
+            m_logoutTime(0),
             m_accountId(0),
             m_rankId(rankId),
-            receiveGuildBankUpdatePackets(false)
+            _syncedBankTabs(0)
         {
         }
 
         void SetStats(Player* player);
-        void SetStats(std::string_view name, uint8 level, uint8 _class, uint8 gender, uint32 zoneId, uint32 accountId);
+        void SetStats(std::string_view name, uint8 level, uint8 _class, uint8 gender, uint32 zoneId, uint32 accountId,
+            uint64 logoutTime);
         bool CheckStats() const;
 
         void SetPublicNote(std::string_view publicNote);
@@ -354,9 +368,16 @@ public: // pussywizard: public class Member
 
         inline Player* FindPlayer() const { return ObjectAccessor::FindConnectedPlayer(m_guid); }
 
-        void SubscribeToGuildBankUpdatePackets() { receiveGuildBankUpdatePackets = true; }
-        void UnsubscribeFromGuildBankUpdatePackets() { receiveGuildBankUpdatePackets = false; }
-        [[nodiscard]] bool ShouldReceiveBankPartialUpdatePackets() const { return receiveGuildBankUpdatePackets; }
+        void SetBankTabSynced(uint8 tabId)
+        {
+            if (tabId < GUILD_BANK_MAX_TABS)
+                _syncedBankTabs |= uint8(1u << tabId);
+        }
+        void ResetSyncedBankTabs() { _syncedBankTabs = 0; }
+        [[nodiscard]] bool IsBankTabSynced(uint8 tabId) const
+        {
+            return tabId < GUILD_BANK_MAX_TABS && (_syncedBankTabs & uint8(1u << tabId)) != 0;
+        }
 
     private:
         uint32 m_guildId;
@@ -377,11 +398,11 @@ public: // pussywizard: public class Member
 
         std::array<int32, GUILD_BANK_MAX_TABS + 1> m_bankWithdraw = {};
 
-        bool receiveGuildBankUpdatePackets;
+        uint8 _syncedBankTabs;
     };
 
     // pussywizard: public GetMember
-    inline const Member* GetMember(ObjectGuid guid) const
+    inline Member const* GetMember(ObjectGuid guid) const
     {
         auto itr = m_members.find(guid.GetCounter());
         return (itr != m_members.end()) ? &itr->second : nullptr;
@@ -569,7 +590,7 @@ private:
 
         void SetInfo(std::string_view name, std::string_view icon);
         void SetText(std::string_view text);
-        void SendText(const Guild* guild, WorldSession* session) const;
+        void SendText(Guild const* guild, WorldSession* session) const;
 
         std::string const& GetName() const { return m_name; }
         std::string const& GetIcon() const { return m_icon; }
@@ -693,17 +714,22 @@ public:
     std::string const& GetInfo() const { return m_info; }
 
     bool SetName(std::string_view const& name);
+    void SetMOTD(std::string_view motd);
+    void SetInfo(std::string_view info);
 
     // Handle client commands
     void HandleRoster(WorldSession* session);
     void HandleQuery(WorldSession* session);
     void HandleSetMOTD(WorldSession* session, std::string_view motd);
     void HandleSetInfo(WorldSession* session, std::string_view info);
-    void HandleSetEmblem(WorldSession* session, const EmblemInfo& emblemInfo);
+    void HandleSetEmblem(WorldSession* session, EmblemInfo const& emblemInfo);
+    void HandleSetEmblem(EmblemInfo const& emblemInfo);
     void HandleSetLeader(WorldSession* session, std::string_view name);
     void HandleSetBankTabInfo(WorldSession* session, uint8 tabId, std::string_view name, std::string_view icon);
-    void HandleSetMemberNote(WorldSession* session, std::string_view name, std::string_view note, bool officer);
+    void HandleSetMemberNote(WorldSession* session, std::string_view name, std::string_view note, bool isPublic);
     void HandleSetRankInfo(WorldSession* session, uint8 rankId, std::string_view name, uint32 rights, uint32 moneyPerDay, std::array<GuildBankRightsAndSlots, GUILD_BANK_MAX_TABS> const& rightsAndSlots);
+    void HandleSetRankInfo(uint8 rankId, Optional<std::string_view> name, Optional<uint32> rights = {},
+        Optional<uint32> moneyPerDay = {});
     void HandleBuyBankTab(WorldSession* session, uint8 tabId);
     void HandleInviteMember(WorldSession* session, std::string const& name);
     void HandleAcceptMember(WorldSession* session);
@@ -714,7 +740,8 @@ public:
     void HandleRemoveRank(WorldSession* session, uint8 rankId);
     void HandleRemoveLowestRank(WorldSession* session);
     void HandleMemberDepositMoney(WorldSession* session, uint32 amount);
-    bool HandleMemberWithdrawMoney(WorldSession* session, uint32 amount, bool repair = false);
+    bool HandleMemberWithdrawMoney(WorldSession* session, uint32 amount, bool repair = false,
+        bool sendResult = true, CharacterDatabaseTransaction trans = nullptr);
     void HandleMemberLogout(WorldSession* session);
     void HandleDisband(WorldSession* session);
 
@@ -726,11 +753,11 @@ public:
     void SendEventLog(WorldSession* session) const;
     void SendBankLog(WorldSession* session, uint8 tabId) const;
     void SendBankTabsInfo(WorldSession* session, bool showTabs = false);
-    void SendBankTabData(WorldSession* session, uint8 tabId, bool sendAllSlots) const;
+    void SendBankTabData(WorldSession* session, uint8 tabId, bool sendAllSlots);
     void SendBankTabText(WorldSession* session, uint8 tabId) const;
     void SendPermissions(WorldSession* session);
     void SendMoneyInfo(WorldSession* session) const;
-    void SendLoginInfo(WorldSession* session);
+    void SendLoginInfo(WorldSession* session, bool reconnect = false);
 
     // Load from DB
     bool LoadFromDB(Field* fields);
@@ -779,8 +806,13 @@ public:
 
     void ResetTimes();
 
-    [[nodiscard]] bool ModifyBankMoney(CharacterDatabaseTransaction trans, const uint64& amount, bool add) { return _ModifyBankMoney(trans, amount, add); }
+    [[nodiscard]] bool ModifyBankMoney(CharacterDatabaseTransaction trans, uint64 const& amount, bool add) { return _ModifyBankMoney(trans, amount, add); }
     [[nodiscard]] uint32 GetMemberSize() const { return m_members.size(); }
+    [[nodiscard]] std::unordered_map<uint32, Member> const& GetUnorderedMembers() const { return m_members; }
+
+    bool HasRankRight(Player* player, uint32 right) const;
+    uint32 GetRankRights(uint8 rankId) const;
+    bool MemberHasTabRights(ObjectGuid guid, uint8 tabId, uint32 rights) const;
 
 protected:
     uint32 m_id;
@@ -804,15 +836,9 @@ protected:
 
 private:
     inline uint8 _GetRanksSize() const { return uint8(m_ranks.size()); }
-    inline const RankInfo* GetRankInfo(uint8 rankId) const { return rankId < _GetRanksSize() ? &m_ranks[rankId] : nullptr; }
+    inline RankInfo const* GetRankInfo(uint8 rankId) const { return rankId < _GetRanksSize() ? &m_ranks[rankId] : nullptr; }
     inline RankInfo* GetRankInfo(uint8 rankId) { return rankId < _GetRanksSize() ? &m_ranks[rankId] : nullptr; }
-    inline bool _HasRankRight(Player* player, uint32 right) const
-    {
-        if (player)
-            if (Member const* member = GetMember(player->GetGUID()))
-                return (_GetRankRights(member->GetRankId()) & right) != GR_RIGHT_EMPTY;
-        return false;
-    }
+    bool _HasRankRight(Player* player, uint32 right) const;
 
     inline uint8 _GetLowestRankId() const { return uint8(m_ranks.size() - 1); }
 
@@ -830,9 +856,9 @@ private:
     // Tries to create new bank tab
     void _CreateNewBankTab();
     // Creates default guild ranks with names in given locale
-    void _CreateDefaultGuildRanks(LocaleConstant loc);
+    void _CreateDefaultGuildRanks(CharacterDatabaseTransaction trans, LocaleConstant loc);
     // Creates new rank
-    bool _CreateRank(std::string_view name, uint32 rights);
+    bool _CreateRank(CharacterDatabaseTransaction trans, std::string_view name, uint32 rights);
     // Update account number when member added/removed from guild
     void _UpdateAccountsNumber();
     bool _IsLeader(Player* player) const;
@@ -861,12 +887,16 @@ private:
     void _MoveItems(MoveItemData* pSrc, MoveItemData* pDest, uint32 splitedAmount);
     bool _DoItemsMove(MoveItemData* pSrc, MoveItemData* pDest, bool sendError, uint32 splitedAmount = 0);
 
-    void _SendBankContent(WorldSession* session, uint8 tabId, bool sendAllSlots) const;
-    void _SendBankMoneyUpdate(WorldSession* session) const;
-    void _SendBankContentUpdate(MoveItemData* pSrc, MoveItemData* pDest) const;
-    void _SendBankContentUpdate(uint8 tabId, SlotIds slots) const;
-    void _SendBankList(WorldSession* session = nullptr, uint8 tabId = 0, bool sendFullSlots = false, SlotIds* slots = nullptr) const;
+    void _SendBankContent(WorldSession* session, uint8 tabId, bool sendAllSlots);
+    void _SendBankMoneyUpdate(WorldSession* session);
+    void _SendBankContentUpdate(MoveItemData* pSrc, MoveItemData* pDest);
+    void _SendBankContentUpdate(uint8 tabId, SlotIds slots);
+    void _SendBankList(WorldSession* session = nullptr, uint8 tabId = 0, bool sendFullSlots = false,
+        SlotIds* slots = nullptr);
 
     void _BroadcastEvent(GuildEvents guildEvent, ObjectGuid guid = ObjectGuid::Empty, Optional<std::string_view> param1 = {}, Optional<std::string_view> param2 = {}, Optional<std::string_view> param3 = {}) const;
+    void _UpdateTimestamp();
+
+    uint32 _timestamp = 0; // Of the last change of the name, emblem or ranks, 0 when nothing changed since the start
 };
 #endif

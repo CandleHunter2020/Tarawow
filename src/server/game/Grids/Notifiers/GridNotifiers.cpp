@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -24,90 +24,159 @@
 
 using namespace Acore;
 
+void VisibilityUpdateBatch::AppendCreate(Player* observer, WorldObject* target)
+{
+    Entry& entry = _entries[observer];
+    target->BuildCreateUpdateBlockForPlayer(&entry.Data, observer);
+    entry.CreatedGuids.push_back(target->GetGUID());
+    if (Unit* unit = target->ToUnit())
+        entry.VisibleNow.push_back(unit);
+}
+
+void VisibilityUpdateBatch::AddOutOfRangeGuid(Player* observer, ObjectGuid guid)
+{
+    Entry& entry = _entries[observer];
+    // UpdateData::BuildPacket writes all OUT_OF_RANGE GUIDs before CREATE blocks;
+    // flush first if this GUID was already created in the current batch.
+    if (!entry.CreatedGuids.empty() && entry.HasCreatedGuid(guid))
+        FlushObserver(observer, entry);
+
+    entry.Data.AddOutOfRangeGUID(guid);
+    if (entry.Data.GetDataSize() >= MAX_UNCOMPRESSED_BATCH_BYTES)
+        FlushObserver(observer, entry);
+}
+
+void VisibilityUpdateBatch::FlushIfFull(Player* observer)
+{
+    auto itr = _entries.find(observer);
+    if (itr != _entries.end() && itr->second.Data.GetDataSize() >= MAX_UNCOMPRESSED_BATCH_BYTES)
+        FlushObserver(observer, itr->second);
+}
+
+void VisibilityUpdateBatch::FlushAll()
+{
+    for (auto& [observer, entry] : _entries)
+        FlushObserver(observer, entry);
+
+    _entries.clear();
+}
+
+void VisibilityUpdateBatch::FlushObserver(Player* observer, Entry& entry)
+{
+    if (!observer->IsInWorld())
+    {
+        entry.Clear();
+        return;
+    }
+
+    if (entry.Data.HasData())
+    {
+        WorldPacket packet;
+        entry.Data.BuildPacket(packet);
+        observer->SendDirectMessage(&packet);
+    }
+
+    for (Unit* unit : entry.VisibleNow)
+    {
+        if (unit->IsInWorld() && observer->HaveAtClient(unit))
+            observer->GetInitialVisiblePackets(unit);
+    }
+
+    entry.Clear();
+}
+
 void VisibleNotifier::Visit(GameObjectMapType& m)
 {
     for (GameObjectMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
     {
         GameObject* go = iter->GetSource();
-        if (i_largeOnly != go->IsVisibilityOverridden())
-            continue;
-
-        vis_guids.erase(go->GetGUID());
-        i_player.UpdateVisibilityOf(go, i_data, i_visibleNow);
+        if (i_batch)
+            i_player.UpdateVisibilityOf(go, *i_batch, true);
+        else
+            i_player.UpdateVisibilityOf(go, i_data, i_visibleNow);
     }
 }
 
 void VisibleNotifier::SendToSelf()
 {
-    // at this moment i_clientGUIDs have guids that not iterate at grid level checks
-    // but exist one case when this possible and object not out of range: transports
-    if (Transport* transport = i_player.GetTransport())
-        for (Transport::PassengerSet::const_iterator itr = transport->GetPassengers().begin(); itr != transport->GetPassengers().end(); ++itr)
+    // Update far visible objects
+    ZoneWideVisibleWorldObjectsSet const* zoneWideVisibleObjects = i_player.GetMap()->GetZoneWideVisibleWorldObjectsForZone(i_player.GetZoneId());
+    if (zoneWideVisibleObjects)
+    {
+        for (WorldObject* obj : *zoneWideVisibleObjects)
         {
-            if (i_largeOnly != (*itr)->IsVisibilityOverridden())
-                continue;
-
-            if (vis_guids.find((*itr)->GetGUID()) != vis_guids.end())
+            switch (obj->GetTypeId())
             {
-                vis_guids.erase((*itr)->GetGUID());
+                case TYPEID_GAMEOBJECT:
+                    if (i_batch)
+                        i_player.UpdateVisibilityOf(obj, *i_batch, true);
+                    else
+                        i_player.UpdateVisibilityOf(obj->ToGameObject(), i_data, i_visibleNow);
 
-                switch ((*itr)->GetTypeId())
-                {
-                    case TYPEID_GAMEOBJECT:
-                        i_player.UpdateVisibilityOf((*itr)->ToGameObject(), i_data, i_visibleNow);
-                        break;
-                    case TYPEID_PLAYER:
-                        i_player.UpdateVisibilityOf((*itr)->ToPlayer(), i_data, i_visibleNow);
-                        (*itr)->ToPlayer()->UpdateVisibilityOf(&i_player);
-                        break;
-                    case TYPEID_UNIT:
-                        i_player.UpdateVisibilityOf((*itr)->ToCreature(), i_data, i_visibleNow);
-                        break;
-                    default:
-                        break;
-                }
+                    break;
+                case TYPEID_UNIT:
+                    if (i_batch)
+                        i_player.UpdateVisibilityOf(obj, *i_batch, true);
+                    else
+                        i_player.UpdateVisibilityOf(obj->ToCreature(), i_data, i_visibleNow);
+
+                    break;
+                case TYPEID_DYNAMICOBJECT:
+                    if (i_batch)
+                        i_player.UpdateVisibilityOf(obj, *i_batch, true);
+                    else
+                        i_player.UpdateVisibilityOf(obj->ToDynObject(), i_data, i_visibleNow);
+
+                    break;
+                default:
+                    break;
             }
         }
-
-    for (GuidUnorderedSet::const_iterator it = vis_guids.begin(); it != vis_guids.end(); ++it)
-    {
-        if (WorldObject* obj = ObjectAccessor::GetWorldObject(i_player, *it))
-        {
-            if (i_largeOnly != obj->IsVisibilityOverridden())
-                continue;
-        }
-
-        // pussywizard: static transports are removed only in RemovePlayerFromMap and here if can no longer detect (eg. phase changed)
-        if ((*it).IsTransport())
-            if (GameObject* staticTrans = i_player.GetMap()->GetGameObject(*it))
-                if (i_player.CanSeeOrDetect(staticTrans, false, true))
-                    continue;
-
-        i_player.m_clientGUIDs.erase(*it);
-        i_data.AddOutOfRangeGUID(*it);
-
-        if ((*it).IsPlayer())
-        {
-            Player* player = ObjectAccessor::FindPlayer(*it);
-            if (player && player->IsInMap(&i_player))
-                player->UpdateVisibilityOf(&i_player);
-        }
     }
+
+    VisibleWorldObjectsMap* visibleWorldObjects = i_player.GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
+    for (VisibleWorldObjectsMap::iterator itr = visibleWorldObjects->begin(); itr != visibleWorldObjects->end();)
+    {
+        WorldObject* obj = itr->second;
+        if (!i_player.IsWorldObjectOutOfSightRange(obj)
+            || i_player.CanSeeOrDetect(obj, false, true))
+        {
+            ++itr;
+            continue;
+        }
+
+        if (i_batch)
+            i_batch->AddOutOfRangeGuid(&i_player, obj->GetGUID());
+        else
+            i_data.AddOutOfRangeGUID(obj->GetGUID());
+
+        if (Player* objPlayer = obj->ToPlayer())
+        {
+            if (i_batch)
+                objPlayer->UpdateVisibilityOf(&i_player, *i_batch);
+            else
+                objPlayer->UpdateVisibilityOf(&i_player);
+        }
+
+        // Clean up references
+        itr = i_player.GetObjectVisibilityContainer().UnlinkVisibilityFromPlayer(obj, itr);
+    }
+
+    if (visibleWorldObjects->empty() && visibleWorldObjects->bucket_count() > 0)
+        visibleWorldObjects->rehash(0);
+
+    if (i_batch)
+        return;
 
     if (!i_data.HasData())
         return;
 
     WorldPacket packet;
     i_data.BuildPacket(packet);
-    i_player.GetSession()->SendPacket(&packet);
+    i_player.SendDirectMessage(&packet);
 
     for (std::vector<Unit*>::const_iterator it = i_visibleNow.begin(); it != i_visibleNow.end(); ++it)
-    {
-        if (i_largeOnly != (*it)->IsVisibilityOverridden())
-            continue;
-
         i_player.GetInitialVisiblePackets(*it);
-    }
 }
 
 void VisibleChangesNotifier::Visit(PlayerMapType& m)
@@ -170,9 +239,16 @@ void PlayerRelocationNotifier::Visit(PlayerMapType& m)
     for (PlayerMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
     {
         Player* player = iter->GetSource();
-        vis_guids.erase(player->GetGUID());
-        i_player.UpdateVisibilityOf(player, i_data, i_visibleNow);
-        player->UpdateVisibilityOf(&i_player); // this notifier with different Visit(PlayerMapType&) than VisibleNotifier is needed to update visibility of self for other players when we move (eg. stealth detection changes)
+        if (i_batch)
+        {
+            i_player.UpdateVisibilityOf(player, *i_batch, true);
+            player->UpdateVisibilityOf(&i_player, *i_batch);
+        }
+        else
+        {
+            i_player.UpdateVisibilityOf(player, i_data, i_visibleNow);
+            player->UpdateVisibilityOf(&i_player); // this notifier with different Visit(PlayerMapType&) than VisibleNotifier is needed to update visibility of self for other players when we move (eg. stealth detection changes)
+        }
     }
 }
 
@@ -184,10 +260,31 @@ void CreatureRelocationNotifier::Visit(PlayerMapType& m)
 
         // NOTIFY_VISIBILITY_CHANGED does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
         if (!player->m_seer->isNeedNotify(NOTIFY_VISIBILITY_CHANGED))
-            player->UpdateVisibilityOf(&i_creature);
+        {
+            if (i_batch)
+                player->UpdateVisibilityOf(&i_creature, *i_batch);
+            else
+                player->UpdateVisibilityOf(&i_creature);
+        }
+
+        // When batching, AI relocation runs in a second pass after batched CREATE packets flush.
+        if (!i_batch && !player->m_seer->isNeedNotify(NOTIFY_AI_RELOCATION) &&
+            !i_creature.IsMoveInLineOfSightStrictlyDisabled())
+            CreatureUnitRelocationWorker(&i_creature, player);
+    }
+}
+
+void CreatureAIRelocationNotifier::Visit(PlayerMapType& m)
+{
+    if (i_creature.IsMoveInLineOfSightStrictlyDisabled())
+        return;
+
+    for (PlayerMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
+    {
+        Player* player = iter->GetSource();
 
         // NOTIFY_AI_RELOCATION does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
-        if (!player->m_seer->isNeedNotify(NOTIFY_AI_RELOCATION) && !i_creature.IsMoveInLineOfSightStrictlyDisabled())
+        if (!player->m_seer->isNeedNotify(NOTIFY_AI_RELOCATION))
             CreatureUnitRelocationWorker(&i_creature, player);
     }
 }
@@ -205,6 +302,36 @@ void AIRelocationNotifier::Visit(CreatureMapType& m)
 
         if (self)
             CreatureUnitRelocationWorker((Creature*)&i_unit, c);
+    }
+}
+
+void AIRelocationNotifier::Visit(PlayerMapType& m)
+{
+    if (!includePlayers)
+        return;
+
+    Creature* creature = i_unit.ToCreature();
+    if (!creature || creature->IsMoveInLineOfSightStrictlyDisabled())
+        return;
+
+    for (PlayerMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
+        CreatureUnitRelocationWorker(creature, iter->GetSource());
+}
+
+// Uses visibility map
+void MessageDistDeliverer::Visit(VisiblePlayersMap const& m)
+{
+    for (auto const& kvPair : m)
+    {
+        Player const* target = kvPair.second;
+        if (i_distSq != 0.0f && target->GetSightPosition().GetExactDist2dSq(i_source) > i_distSq)
+            continue;
+
+        // @todo: Might not need this check anymore
+        if (skipped_receiver == target)
+            continue;
+
+        target->SendDirectMessage(i_message);
     }
 }
 
@@ -354,22 +481,9 @@ void MessageDistDelivererToHostile::Visit(DynamicObjectMapType& m)
     }
 }
 
-template<class T>
-void ObjectUpdater::Visit(GridRefMgr<T>& m)
-{
-    T* obj;
-    for (typename GridRefMgr<T>::iterator iter = m.begin(); iter != m.end(); )
-    {
-        obj = iter->GetSource();
-        ++iter;
-        if (obj->IsInWorld() && (i_largeOnly == obj->IsVisibilityOverridden()))
-            obj->Update(i_timeDiff);
-    }
-}
-
 bool AnyDeadUnitObjectInRangeCheck::operator()(Player* u)
 {
-    return !u->IsAlive() && !u->HasAuraType(SPELL_AURA_GHOST) && i_searchObj->IsWithinDistInMap(u, i_range);
+    return !u->IsAlive() && !u->HasGhostAura() && i_searchObj->IsWithinDistInMap(u, i_range);
 }
 
 bool AnyDeadUnitObjectInRangeCheck::operator()(Corpse* u)
@@ -396,7 +510,3 @@ bool AnyDeadUnitSpellTargetInRangeCheck::operator()(Creature* u)
 {
     return AnyDeadUnitObjectInRangeCheck::operator()(u) && i_check(u);
 }
-
-template void ObjectUpdater::Visit<Creature>(CreatureMapType&);
-template void ObjectUpdater::Visit<GameObject>(GameObjectMapType&);
-template void ObjectUpdater::Visit<DynamicObject>(DynamicObjectMapType&);

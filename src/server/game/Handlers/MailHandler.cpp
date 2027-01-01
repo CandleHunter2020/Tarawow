@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,21 +16,26 @@
  */
 
 #include "AccountMgr.h"
-#include "Chat.h"
 #include "CharacterCache.h"
-#include "DBCStores.h"
+#include "Chat.h"
 #include "DatabaseEnv.h"
+#include "DBCStores.h"
 #include "GameTime.h"
 #include "Item.h"
 #include "Language.h"
 #include "Log.h"
 #include "Mail.h"
+#include "MailMgr.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
+#include "RBAC.h"
 #include "ScriptMgr.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <set>
+#include <utility>
 
 #define MAX_INBOX_CLIENT_CAPACITY 50
 
@@ -38,9 +43,9 @@ bool WorldSession::CanOpenMailBox(ObjectGuid guid)
 {
     if (guid == _player->GetGUID())
     {
-        if (_player->GetSession()->GetSecurity() < SEC_MODERATOR)
+        if (!HasPermission(rbac::RBAC_PERM_COMMAND_MAILBOX))
         {
-            LOG_ERROR("network.opcode", "{} attempt open mailbox in cheating way.", _player->GetName());
+            LOG_WARN("cheat", "{} attempted to open mailbox by using a cheat.", _player->GetName());
             return false;
         }
     }
@@ -72,13 +77,6 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
     recvData >> receiver;
 
     recvData >> subject;
-
-    // prevent client crash
-    if (subject.find("| |") != std::string::npos || body.find("| |") != std::string::npos)
-    {
-        return;
-    }
-
     recvData >> body;
 
     recvData >> unk1;                                      // stationery?
@@ -109,16 +107,33 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
     // packet read complete, now do check
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     if (receiver.empty())
         return;
 
     Player* player = _player;
 
+    // prevent client crash
+    if (subject.find("| |") != std::string::npos || body.find("| |") != std::string::npos)
+    {
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
+
+    if (sWorld->getBoolConfig(CONFIG_TRIAL_RESTRICTION_MAIL) && IsTrialAccount())
+    {
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_DISABLED_FOR_TRIAL_ACC);
+        return;
+    }
+
     if (player->GetLevel() < sWorld->getIntConfig(CONFIG_MAIL_LEVEL_REQ))
     {
         ChatHandler(this).SendNotification(LANG_MAIL_SENDER_REQ, sWorld->getIntConfig(CONFIG_MAIL_LEVEL_REQ));
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_NO_MESSAGE);
         return;
     }
 
@@ -213,7 +228,7 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
 
     uint32 rc_account = receive ? receive->GetSession()->GetAccountId() : sCharacterCache->GetCharacterAccountIdByGuid(receiverGuid);
 
-    if (/*!accountBound*/ GetAccountId() != rc_account && !sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_MAIL) && player->GetTeamId() != rc_teamId && AccountMgr::IsPlayerAccount(GetSecurity()))
+    if (/*!accountBound*/ GetAccountId() != rc_account && player->GetTeamId() != rc_teamId && !HasPermission(rbac::RBAC_PERM_TWO_SIDE_INTERACTION_MAIL))
     {
         player->SendMailResult(0, MAIL_SEND, MAIL_ERR_NOT_YOUR_TEAM);
         return;
@@ -232,7 +247,7 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
         Item* item = player->GetItemByGuid(itemGUIDs[i]);
 
         // prevent sending bag with items (cheat: can be placed in bag after adding equipped empty bag to mail)
-        if (!item)
+        if (!item || (player->IsBankPos(item->GetPos()) && !CanUseBank()))
         {
             player->SendMailResult(0, MAIL_SEND, MAIL_ERR_MAIL_ATTACHMENT_INVALID);
             return;
@@ -269,7 +284,7 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
             return;
         }
 
-        if (!sScriptMgr->CanSendMail(player, receiverGuid, mailbox, subject, body, money, COD, item))
+        if (!sScriptMgr->OnPlayerCanSendMail(player, receiverGuid, mailbox, subject, body, money, COD, item))
         {
             player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
             return;
@@ -278,13 +293,32 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
         items[i] = item;
     }
 
-    if (!items_count && !sScriptMgr->CanSendMail(player, receiverGuid, mailbox, subject, body, money, COD, nullptr))
+    if (!items_count && !sScriptMgr->OnPlayerCanSendMail(player, receiverGuid, mailbox, subject, body, money, COD, nullptr))
     {
         player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
         return;
     }
 
     player->SendMailResult(0, MAIL_SEND, MAIL_OK);
+
+    if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
+    {
+        if (items_count > 0)
+        {
+            for (uint8 i = 0; i < items_count; ++i)
+            {
+                Item* item = items[i];
+                LOG_GM(GetAccountId(), "GM {} (Account: {}) sent mail to {} (Account: {}) with item: {} (Entry: {} Count: {})",
+                    player->GetName(), GetAccountId(), receiver, rc_account,
+                    item->GetTemplate()->Name1, item->GetEntry(), item->GetCount());
+            }
+        }
+        if (money > 0)
+        {
+            LOG_GM(GetAccountId(), "GM {} (Account: {}) sent mail to {} (Account: {}) with money: {}",
+                player->GetName(), GetAccountId(), receiver, rc_account, money);
+        }
+    }
 
     player->ModifyMoney(-int32(reqmoney));
     player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_MAIL, cost);
@@ -295,12 +329,16 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
 
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
+    std::string itemLogStr = "";
     if (items_count > 0 || money > 0)
     {
         if (items_count > 0)
         {
             for (uint8 i = 0; i < items_count; ++i)
             {
+                // log item
+                itemLogStr += Acore::StringFormat("{} (Entry: {}) x{}, ", items[i]->GetTemplate()->Name1, items[i]->GetEntry(), items[i]->GetCount());
+
                 Item* item = items[i];
 
                 item->SetNotRefundable(GetPlayer()); // makes the item no longer refundable
@@ -323,7 +361,7 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
         {
             CleanStringForMysqlQuery(subject);
             CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"{}\", NOW(), {})",
-                GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetRemoteAddress(), rc_account, receiver, money, subject, 5);
+                GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetLoggableRemoteAddress(), rc_account, receiver, money, subject, 5);
         }
     }
 
@@ -338,10 +376,15 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
     draft
     .AddMoney(money)
     .AddCOD(COD)
-    .SendMailTo(trans, MailReceiver(receive, receiverGuid.GetCounter()), MailSender(player), body.empty() ? MAIL_CHECK_MASK_COPIED : MAIL_CHECK_MASK_HAS_BODY, deliver_delay);
+    .SendMailTo(trans, MailReceiver(receive, receiverGuid.GetCounter()), MailSender(player),
+        body.empty() ? MAIL_CHECK_MASK_NONE : MAIL_CHECK_MASK_HAS_BODY, deliver_delay);
 
     player->SaveInventoryAndGoldToDB(trans);
     CharacterDatabase.CommitTransaction(trans);
+
+    LOG_INFO("entities.player.mail", "Mail: Account: {} (IP: {}), Player [{}] ({}) sent mail to Player [{}] ({}): subject='{}', body='{}', {} copper, {} COD copper, sent item(s) [{}]",
+        GetAccountId(), GetRemoteAddress(), player->GetName(), player->GetGUID().GetCounter(),
+        receiver, receiverGuid.GetCounter(), subject, body, money, COD, itemLogStr);
 }
 
 //called when mail is read
@@ -377,12 +420,15 @@ void WorldSession::HandleMailDelete(WorldPacket& recvData)
     recvData.read_skip<uint32>();                          // mailTemplateId
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(mailId, MAIL_DELETED, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     Mail* m = _player->GetMail(mailId);
     Player* player = _player;
     player->m_mailsUpdated = true;
-    if (m)
+    if (m && m->state != MAIL_STATE_DELETED)
     {
         // delete shouldn't show up for COD mails
         if (m->COD)
@@ -391,11 +437,17 @@ void WorldSession::HandleMailDelete(WorldPacket& recvData)
             return;
         }
 
+        time_t curTime = GameTime::GetGameTime().count();
+        if (!(m->checked & MAIL_CHECK_MASK_READ) && curTime >= m->deliver_time && curTime <= m->expire_time
+            && player->unReadMails)
+            --player->unReadMails;
+
         m->state = MAIL_STATE_DELETED;
 
-        sCharacterCache->DecreaseCharacterMailCount(player->GetGUID());
+        sMailMgr->OnMailDeleted(player->GetGUID().GetCounter());
     }
     player->SendMailResult(mailId, MAIL_DELETED, MAIL_OK);
+    ScheduleMailListRefill(mailId);
 }
 
 void WorldSession::HandleMailReturnToSender(WorldPacket& recvData)
@@ -407,11 +459,15 @@ void WorldSession::HandleMailReturnToSender(WorldPacket& recvData)
     recvData.read_skip<uint64>();                          // original sender GUID for return to, not used
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(mailId, MAIL_RETURNED_TO_SENDER, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     Player* player = _player;
+    time_t curTime = GameTime::GetGameTime().count();
     Mail* m = player->GetMail(mailId);
-    if (!m || m->state == MAIL_STATE_DELETED || m->deliver_time > GameTime::GetGameTime().count())
+    if (!m || m->state == MAIL_STATE_DELETED || m->deliver_time > curTime)
     {
         player->SendMailResult(mailId, MAIL_RETURNED_TO_SENDER, MAIL_ERR_INTERNAL_ERROR);
         return;
@@ -422,14 +478,14 @@ void WorldSession::HandleMailReturnToSender(WorldPacket& recvData)
         for (MailItemInfoVec::iterator itr = m->items.begin(); itr != m->items.end(); ++itr)
         {
             Item* item = player->GetMItem(itr->item_guid);
-            if (item && !sScriptMgr->CanSendMail(player, ObjectGuid(HighGuid::Player, m->sender), mailbox, m->subject, m->body, m->money, m->COD, item))
+            if (item && !sScriptMgr->OnPlayerCanSendMail(player, ObjectGuid(HighGuid::Player, m->sender), mailbox, m->subject, m->body, m->money, m->COD, item))
             {
                 player->SendMailResult(mailId, MAIL_RETURNED_TO_SENDER, MAIL_ERR_INTERNAL_ERROR);
                 return;
             }
         }
     }
-    else if (!sScriptMgr->CanSendMail(player, ObjectGuid(HighGuid::Player, m->sender), mailbox, m->subject, m->body, m->money, m->COD, nullptr))
+    else if (!sScriptMgr->OnPlayerCanSendMail(player, ObjectGuid(HighGuid::Player, m->sender), mailbox, m->subject, m->body, m->money, m->COD, nullptr))
     {
         player->SendMailResult(mailId, MAIL_RETURNED_TO_SENDER, MAIL_ERR_INTERNAL_ERROR);
         return;
@@ -448,6 +504,8 @@ void WorldSession::HandleMailReturnToSender(WorldPacket& recvData)
     trans->Append(stmt);
 
     player->RemoveMail(mailId);
+    if (!(m->checked & MAIL_CHECK_MASK_READ) && curTime <= m->expire_time && player->unReadMails)
+        --player->unReadMails;
 
     // only return mail if the player exists (and delete if not existing)
     if (m->messageType == MAIL_NORMAL && m->sender)
@@ -474,8 +532,9 @@ void WorldSession::HandleMailReturnToSender(WorldPacket& recvData)
 
     delete m;                                               //we can deallocate old mail
     player->SendMailResult(mailId, MAIL_RETURNED_TO_SENDER, MAIL_OK);
+    ScheduleMailListRefill(mailId);
 
-    sCharacterCache->DecreaseCharacterMailCount(player->GetGUID());
+    sMailMgr->OnMailDeleted(player->GetGUID().GetCounter());
 }
 
 //called when player takes item attached in mail
@@ -489,7 +548,10 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
     recvData >> itemLowGuid;    // item guid low
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(mailId, MAIL_ITEM_TAKEN, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     Player* player = _player;
 
@@ -561,7 +623,7 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
                     std::string subj = m->subject;
                     CleanStringForMysqlQuery(subj);
                     CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"{}\", NOW(), {})",
-                        GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetRemoteAddress(), sender_accId, senderName, m->COD, subj, 1);
+                        GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetLoggableRemoteAddress(), sender_accId, senderName, m->COD, subj, 1);
                 }
             }
 
@@ -575,13 +637,24 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
 
         uint32 count = it->GetCount();                      // save counts before store and possible merge with deleting
         it->SetState(ITEM_UNCHANGED);                       // need to set this state, otherwise item cannot be removed later, if neccessary
-        player->MoveItemToInventory(dest, it, true);
+
+        // `stored` is the stack the character ends up holding. On a full stack merge, `it` is marked for removal
+        // and `SaveInventoryAndGoldToDB` below deletes it, so we pass `stored` instead of `it` to downstream hooks.
+        Item* stored = player->MoveItemToInventory(dest, it, true);
+
+        if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
+        {
+            LOG_GM(GetAccountId(), "GM {} (Account: {}) took mail item: {} (Entry: {} Count: {}) from mailbox",
+                player->GetName(), GetAccountId(), it->GetTemplate()->Name1, it->GetEntry(), count);
+        }
 
         player->SaveInventoryAndGoldToDB(trans);
         player->_SaveMail(trans);
         CharacterDatabase.CommitTransaction(trans);
 
         player->SendMailResult(mailId, MAIL_ITEM_TAKEN, MAIL_OK, 0, itemLowGuid, count);
+
+        sScriptMgr->OnPlayerAfterTakeItemFromMail(player, stored, count);
     }
     else
         player->SendMailResult(mailId, MAIL_ITEM_TAKEN, MAIL_ERR_EQUIP_ERROR, msg);
@@ -595,7 +668,10 @@ void WorldSession::HandleMailTakeMoney(WorldPacket& recvData)
     recvData >> mailId;
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(mailId, MAIL_MONEY_TAKEN, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     Player* player = _player;
 
@@ -610,6 +686,12 @@ void WorldSession::HandleMailTakeMoney(WorldPacket& recvData)
     {
         player->SendMailResult(mailId, MAIL_MONEY_TAKEN, MAIL_ERR_EQUIP_ERROR, EQUIP_ERR_TOO_MUCH_GOLD);
         return;
+    }
+
+    if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
+    {
+        LOG_GM(GetAccountId(), "GM {} (Account: {}) took mail money: {} from mailbox",
+            player->GetName(), GetAccountId(), m->money);
     }
 
     m->money = 0;
@@ -632,8 +714,24 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
     recvData >> mailbox;
 
     if (!CanOpenMailBox(mailbox))
+    {
+        // Clear the client's pending mail command state; MAIL_SEND has no side effect on error.
+        _player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
+    SendMailList();
+
+    // recalculate m_nextMailDelivereTime and unReadMails
+    _player->UpdateNextMailTimeAndUnreads();
+}
+
+// Builds and sends the inbox. Normally a reply to CMSG_GET_MAIL_LIST, but it is also pushed
+// unsolicited on delivery or removal when Mail.PushInboxOnDelivery or Mail.AutoRefillInbox is on,
+// because the client refuses to re-query its inbox more than once a minute and would otherwise
+// show a stale mailbox
+void WorldSession::SendMailList(bool keepShownOrder)
+{
     Player* player = _player;
 
     uint8 mailsCount = 0;
@@ -644,7 +742,45 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
     data << uint8(0);                                       // mail's count
     time_t cur_time = GameTime::GetGameTime().count();
 
+    // skip deleted or not delivered (deliver delay not expired) mails
+    auto isListed = [cur_time](Mail const* mail)
+    {
+        return mail->state != MAIL_STATE_DELETED && cur_time >= mail->deliver_time && cur_time <= mail->expire_time;
+    };
+
+    std::vector<Mail const*> mails;
+    if (keepShownOrder)
+    {
+        // The client remembers a shift-click loot by list position, so shown mail keeps its place and
+        // new mail goes below it. If the shown mail isn't tracked or one is gone, the order can't be
+        // kept, so skip the push
+        if (!_shownMailTracked)
+            return;
+
+        for (uint32 mailId : _shownMailIds)
+        {
+            Mail const* mail = player->GetMail(mailId);
+            if (!mail || !isListed(mail))
+                return;
+
+            mails.push_back(mail);
+        }
+    }
+
     for (Mail const* mail : player->GetMails())
+    {
+        if (!isListed(mail))
+            continue;
+
+        if (keepShownOrder && std::ranges::find(_shownMailIds, mail->messageID) != _shownMailIds.end())
+            continue;
+
+        mails.push_back(mail);
+    }
+
+    std::vector<uint32> shownMailIds;
+
+    for (Mail const* mail : mails)
     {
         // prevent client storage overflow
         if (mailsCount >= MAX_INBOX_CLIENT_CAPACITY)
@@ -653,15 +789,29 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
             continue;
         }
 
-        // skip deleted or not delivered (deliver delay not expired) mails
-        if (mail->state == MAIL_STATE_DELETED || cur_time < mail->deliver_time || cur_time > mail->expire_time)
-        {
-            continue;
-        }
-
         uint8 item_count = uint8(mail->items.size());            // max count is MAX_MAIL_ITEMS (12)
 
-        std::size_t next_mail_size = 2 + 4 + 1 + (mail->messageType == MAIL_NORMAL ? 8 : 4) + 4 * 8 + (mail->subject.size() + 1) + (mail->body.size() + 1) + 1 + item_count * (1 + 4 + 4 + MAX_INSPECTED_ENCHANTMENT_SLOT * 3 * 4 + 4 + 4 + 4 + 4 + 4 + 4 + 1);
+        // prevent client crash
+        std::string subject = mail->subject;
+        std::string body = mail->body;
+
+        if (subject.find("| |") != std::string::npos)
+        {
+            subject = "";
+        }
+        if (body.find("| |") != std::string::npos)
+        {
+            body = "";
+        }
+
+        // Declared length of this entry. Must match the bytes written below: the uint16 size itself,
+        // uint32 id, uint8 type, the sender as a guid or an entry, six uint32 fields and one float,
+        // both null terminated strings, the uint8 item count and the items. The strings are measured
+        // after sanitisation, because the sanitised ones are what gets written
+        std::size_t const sender_size = mail->messageType == MAIL_NORMAL ? 8 : 4;
+        std::size_t const item_size = 1 + 4 + 4 + MAX_INSPECTED_ENCHANTMENT_SLOT * 3 * 4 + 4 + 4 + 4 + 4 + 4 + 4 + 1;
+        std::size_t next_mail_size = 2 + 4 + 1 + sender_size + 7 * 4
+            + (subject.size() + 1) + (body.size() + 1) + 1 + item_count * item_size;
 
         if (data.wpos() + next_mail_size > MAX_NETCLIENT_PACKET_SIZE)
         {
@@ -684,19 +834,6 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
             case MAIL_CALENDAR:
                 data << uint32(mail->sender);            // creature/gameobject entry, auction id, calendar event id?
                 break;
-        }
-
-        // prevent client crash
-        std::string subject = mail->subject;
-        std::string body = mail->body;
-
-        if (subject.find("| |") != std::string::npos)
-        {
-            subject = "";
-        }
-        if (body.find("| |") != std::string::npos)
-        {
-            body = "";
         }
 
         data << uint32(mail->COD);                                      // COD
@@ -732,7 +869,7 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
             // stack count
             data << uint32((item ? item->GetCount() : 0));
             // charges
-            data << uint32((item ? item->GetSpellCharges() : 0));
+            data << uint32((item ? item->GetOnUseSpellCharges() : 0));
             // durability
             data << uint32((item ? item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) : 0));
             // durability
@@ -741,16 +878,37 @@ void WorldSession::HandleGetMailList(WorldPacket& recvData)
             data << uint8(0);
         }
 
+        shownMailIds.push_back(mail->messageID);
         ++realCount;
         ++mailsCount;
     }
+
+    // no new mail fit below the shown ones, e.g. the next one is too big for the packet
+    if (keepShownOrder && mailsCount == _shownMailIds.size())
+        return;
 
     data.put<uint32>(0, realCount);     //  this will display warning about undelivered mail to player if realCount > mailsCount
     data.put<uint8>(4, mailsCount);     // set real send mails to client
     SendPacket(&data);
 
-    // recalculate m_nextMailDelivereTime and unReadMails
-    _player->UpdateNextMailTimeAndUnreads();
+    _mailListRefillTimer = 0;
+    _shownMailTracked = sWorld->getIntConfig(CONFIG_MAIL_AUTO_REFILL_INBOX)
+        || sWorld->getBoolConfig(CONFIG_MAIL_PUSH_INBOX_ON_DELIVERY);
+    if (_shownMailTracked)
+        _shownMailIds = std::move(shownMailIds);
+    else
+        _shownMailIds.clear();
+}
+
+// The client only drops a deleted or returned mail from its cached list, so mail left out by the
+// inbox cap stays hidden until its once a minute re-query. Pushing the inbox pulls it in, the delay
+// batches a burst of deletions into one push
+void WorldSession::ScheduleMailListRefill(uint32 removedMailId)
+{
+    // the client gets MAIL_OK for unknown mail ids too, but only a shown mail frees a slot
+    uint32 const delay = sWorld->getIntConfig(CONFIG_MAIL_AUTO_REFILL_INBOX);
+    if (std::erase(_shownMailIds, removedMailId) && delay)
+        _mailListRefillTimer = delay;
 }
 
 //used when player copies mail body to his inventory
@@ -763,7 +921,10 @@ void WorldSession::HandleMailCreateTextItem(WorldPacket& recvData)
     recvData >> mailId;
 
     if (!CanOpenMailBox(mailbox))
+    {
+        _player->SendMailResult(mailId, MAIL_MADE_PERMANENT, MAIL_ERR_INTERNAL_ERROR);
         return;
+    }
 
     Player* player = _player;
 
@@ -832,9 +993,12 @@ void WorldSession::HandleQueryNextMailTime(WorldPacket& /*recvData*/)
 
         uint32 count = 0;
         time_t now = GameTime::GetGameTime().count();
-        std::set<uint32> sentSenders;
+        std::set<std::pair<uint8, uint32>> sentSenders;
         for (Mail const* mail : _player->GetMails())
         {
+            if (mail->state == MAIL_STATE_DELETED)
+                continue;
+
             // must be not checked yet
             if (mail->checked & MAIL_CHECK_MASK_READ)
                 continue;
@@ -844,7 +1008,7 @@ void WorldSession::HandleQueryNextMailTime(WorldPacket& /*recvData*/)
                 continue;
 
             // only send each mail sender once
-            if (sentSenders.count(mail->sender))
+            if (!sentSenders.emplace(mail->messageType, mail->sender).second)
                 continue;
 
             data << (mail->messageType == MAIL_NORMAL ? ObjectGuid::Create<HighGuid::Player>(mail->sender) : ObjectGuid::Empty);  // player guid
@@ -853,13 +1017,18 @@ void WorldSession::HandleQueryNextMailTime(WorldPacket& /*recvData*/)
             data << uint32(mail->stationery);
             data << float(mail->deliver_time - now);
 
-            sentSenders.insert(mail->sender);
             ++count;
             if (count == 2)                                  // do not display more than 2 mails
                 break;
         }
 
-        data.put<uint32>(4, count);
+        if (count > 0)
+            data.put<uint32>(4, count);
+        else
+        {
+            _player->unReadMails = 0;
+            data.put<float>(0, float(-DAY));
+        }
     }
     else
     {

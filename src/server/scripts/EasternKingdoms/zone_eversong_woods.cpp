@@ -1,22 +1,24 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "Common.h"
+#include "AreaTriggerScript.h"
 #include "CreatureScript.h"
+#include "ObjectMgr.h"
+#include "Player.h"
 #include "ScriptedCreature.h"
 
 enum Partygoer_Pather
@@ -62,7 +64,7 @@ struct npc_partygoer_pather : public ScriptedAI
             switch (eventId)
             {
             case EVENT_PATH:
-                me->GetMotionMaster()->MovePath(_path, false);
+                me->GetMotionMaster()->MoveWaypoint(_path, false);
                 break;
             case EVENT_RANDOM_ACTION_PATHER:
             {
@@ -141,7 +143,7 @@ struct npc_partygoer : public ScriptedAI
 
     void Reset() override
     {
-        _events.ScheduleEvent(EVENT_RANDOM_ACTION, urand(1000, 20000));
+        _events.ScheduleEvent(EVENT_RANDOM_ACTION, 1s, 20s);
     }
 
     void UpdateAI(uint32 diff) override
@@ -217,8 +219,63 @@ private:
     float    _facing;
 };
 
+// 16802 - Lor'themar Theron
+/// @todo add abilities/timers
+struct npc_lor_themar_theron : public ScriptedAI
+{
+    npc_lor_themar_theron(Creature* creature) : ScriptedAI(creature) { }
+
+    void JustDied(Unit* /*killer*/) override
+    {
+        DoRewardPlayersInArea();
+    }
+
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        if (!UpdateVictim())
+            return;
+
+        DoMeleeAttackIfReady();
+    }
+};
+
+enum DuskwitherSpire
+{
+    AT_DUSKWITHER_SPIRE_BASE = 4233,
+    AT_DUSKWITHER_SPIRE_TOP  = 4267,
+    SPELL_TRANSLOCATE_UP     = 26566,
+    SPELL_TRANSLOCATE_DOWN   = 26572
+};
+
+class at_duskwither_spire_orb : public AreaTriggerScript
+{
+public:
+    at_duskwither_spire_orb() : AreaTriggerScript("at_duskwither_spire_orb") { }
+
+    bool OnTrigger(Player* player, AreaTrigger const* trigger) override
+    {
+        // Ghosts cannot click gameobjects, so they are moved on walk-in; living players use the orb by clicking
+        if (player->IsAlive())
+            return false;
+
+        switch (trigger->entry)
+        {
+            case AT_DUSKWITHER_SPIRE_BASE:
+                player->CastSpell(player, SPELL_TRANSLOCATE_UP, true);
+                return true;
+            case AT_DUSKWITHER_SPIRE_TOP:
+                player->CastSpell(player, SPELL_TRANSLOCATE_DOWN, true);
+                return true;
+            default:
+                return false;
+        }
+    }
+};
+
 void AddSC_eversong_woods()
 {
     RegisterCreatureAI(npc_partygoer_pather);
     RegisterCreatureAI(npc_partygoer);
+    RegisterCreatureAI(npc_lor_themar_theron);
+    new at_duskwither_spire_orb();
 }

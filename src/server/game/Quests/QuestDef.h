@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -129,13 +129,13 @@ enum QuestFlags
 {
     // Flags used at server and sent to client
     QUEST_FLAGS_NONE                    = 0x00000000,
-    QUEST_FLAGS_STAY_ALIVE              = 0x00000001,   // Not used currently
+    QUEST_FLAGS_STAY_ALIVE              = 0x00000001,   // Quest is failed when the player dies
     QUEST_FLAGS_PARTY_ACCEPT            = 0x00000002,   // Not used currently. If player in party, all players that can accept this quest will receive confirmation box to accept quest CMSG_QUEST_CONFIRM_ACCEPT/SMSG_QUEST_CONFIRM_ACCEPT
     QUEST_FLAGS_EXPLORATION             = 0x00000004,   // Not used currently
     QUEST_FLAGS_SHARABLE                = 0x00000008,   // Can be shared: Player::CanShareQuest()
     QUEST_FLAGS_HAS_CONDITION           = 0x00000010,   // Not used currently
     QUEST_FLAGS_HIDE_REWARD_POI         = 0x00000020,   // Not used currently: Unsure of content
-    QUEST_FLAGS_RAID                    = 0x00000040,   // Not used currently
+    QUEST_FLAGS_RAID                    = 0x00000040,   // Can be completed in a raid group
     QUEST_FLAGS_TBC                     = 0x00000080,   // Not used currently: Available if TBC expansion enabled only
     QUEST_FLAGS_NO_MONEY_FROM_XP        = 0x00000100,   // Not used currently: Experience is not converted to gold at max level
     QUEST_FLAGS_HIDDEN_REWARDS          = 0x00000200,   // Items and money rewarded only sent in SMSG_QUESTGIVER_OFFER_REWARD (not in SMSG_QUESTGIVER_QUEST_DETAILS or in client quest log(SMSG_QUEST_QUERY_RESPONSE))
@@ -176,7 +176,8 @@ enum QuestSpecialFlags
     QUEST_SPECIAL_FLAGS_SPEAKTO                 = 0x0400,   // Internal flag computed only
     QUEST_SPECIAL_FLAGS_KILL                    = 0x0800,   // Internal flag computed only
     QUEST_SPECIAL_FLAGS_TIMED                   = 0x1000,   // Internal flag computed only
-    QUEST_SPECIAL_FLAGS_PLAYER_KILL             = 0x2000    // Internal flag computed only
+    QUEST_SPECIAL_FLAGS_PLAYER_KILL             = 0x2000,   // Internal flag computed only
+    QUEST_SPECIAL_FLAGS_COMPLETED_AT_START      = 0x4000    // Internal flag computed only
 };
 
 struct QuestLocale
@@ -249,6 +250,7 @@ public:
     [[nodiscard]] int32  GetPrevQuestId() const { return PrevQuestId; }
     [[nodiscard]] uint32 GetNextQuestId() const { return NextQuestId; }
     [[nodiscard]] int32  GetExclusiveGroup() const { return ExclusiveGroup; }
+    [[nodiscard]] uint32 GetBreadcrumbForQuestId() const { return BreadcrumbForQuestId; }
     [[nodiscard]] uint32 GetNextQuestInChain() const { return RewardNextQuest; }
     [[nodiscard]] uint32 GetCharTitleId() const { return RewardTitleId; }
     [[nodiscard]] uint32 GetPlayersSlain() const { return RequiredPlayerKills; }
@@ -294,6 +296,7 @@ public:
     [[nodiscard]] bool   IsDFQuest() const { return SpecialFlags & QUEST_SPECIAL_FLAGS_DF_QUEST; }
     [[nodiscard]] bool   IsPVPQuest() const { return Type == QUEST_TYPE_PVP; }
     [[nodiscard]] uint32 CalculateHonorGain(uint8 level) const;
+    [[nodiscard]] uint32 GetRewardReputationMask() const { return RewardReputationMask; } // bit i: the client adds no allies of RewardFactionId[i]
 
     // multiple values
     std::string ObjectiveText[QUEST_OBJECTIVES_COUNT];
@@ -360,6 +363,7 @@ protected:
     uint32 RequiredPlayerKills;
     uint32 RewardTalents;
     int32  RewardArenaPoints;
+    uint32 RewardReputationMask;
     uint32 RewardNextQuest;
     uint32 RewardXPDifficulty;
     uint32 StartItem;
@@ -390,6 +394,7 @@ protected:
     int32  PrevQuestId            = 0;
     uint32 NextQuestId            = 0;
     int32  ExclusiveGroup         = 0;
+    uint32 BreadcrumbForQuestId   = 0;
     uint32 RewardMailTemplateId   = 0;
     uint32 RewardMailDelay        = 0;
     uint32 RequiredSkillId        = 0;

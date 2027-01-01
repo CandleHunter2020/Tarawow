@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -23,6 +23,7 @@ class AuraEffect;
 class Aura;
 class SpellInfo;
 
+#include "Duration.h"
 #include "Spell.h"
 #include "SpellAuras.h"
 
@@ -88,9 +89,15 @@ public:
     int32 GetTotalTicks() const;
     void ResetPeriodic(bool resetPeriodicTimer = false) { if (resetPeriodicTimer) m_periodicTimer = m_amplitude; m_tickNumber = 0;}
     void ResetTicks() { m_tickNumber = 0; }
+    [[nodiscard]] bool TryConsumeClientPeriodicTrigger();
+    [[nodiscard]] bool TryConsumeClientPeriodicTrigger(TimePoint now);
 
     bool IsPeriodic() const { return m_isPeriodic; }
-    void SetPeriodic(bool isPeriodic) { m_isPeriodic = isPeriodic; }
+    void SetPeriodic(bool isPeriodic)
+    {
+        m_isPeriodic = isPeriodic;
+        m_base->_SetPeriodicEffect(m_effIndex, isPeriodic);
+    }
     bool IsAffectedOnSpell(SpellInfo const* spell) const;
     bool HasSpellClassMask() const;
 
@@ -98,6 +105,7 @@ public:
     void PeriodicTick(AuraApplication* aurApp, Unit* caster) const;
 
     void HandleProc(AuraApplication* aurApp, ProcEventInfo& eventInfo);
+    bool CheckEffectProc(AuraApplication* aurApp, ProcEventInfo& eventInfo) const;
 
     void CleanupTriggeredSpells(Unit* target);
 
@@ -110,11 +118,11 @@ public:
     uint8 GetCasterLevel() const { return m_casterLevel; }
     bool CanApplyResilience() const { return m_applyResilience; }
     float GetPctMods() const { return m_pctMods; }
+    void SetPctMods(float pctMods) { m_pctMods = pctMods; }
 
-    // xinef: stacking
-    uint32 GetAuraGroup() const { return m_auraGroup; }
     int32 GetOldAmount() const { return m_oldAmount; }
     void SetOldAmount(int32 amount) { m_oldAmount = amount; }
+    [[nodiscard]] bool IsEnabled() const { return m_isAuraEnabled; }
     void SetEnabled(bool enabled) { m_isAuraEnabled = enabled; }
 
 private:
@@ -130,8 +138,6 @@ private:
     float m_critChance;
     float m_pctMods;
 
-    // xinef: stacking
-    uint32 m_auraGroup;
     int32 m_oldAmount;
     bool m_isAuraEnabled;
     // xinef: channel information for channel triggering
@@ -142,10 +148,12 @@ private:
     int32 m_periodicTimer;
     int32 m_amplitude;
     uint32 m_tickNumber;
+    TimePoint _nextClientTriggerTime;
 
     uint8 const m_effIndex;
     bool m_canBeRecalculated;
     bool m_isPeriodic;
+    bool m_isRecalculatingPassiveAuras = false;
 private:
     float CalcPeriodicCritChance(Unit const* caster, Unit const* target) const;
 
@@ -207,6 +215,7 @@ public:
     void HandleModThreat(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleAuraModTotalThreat(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleModTaunt(AuraApplication const* aurApp, uint8 mode, bool apply) const;
+    void HandleModDetaunt(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     //  control
     void HandleModConfuse(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleModFear(AuraApplication const* aurApp, uint8 mode, bool apply) const;
@@ -298,6 +307,7 @@ public:
     void HandleModDamagePercentDone(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleModOffhandDamagePercent(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleShieldBlockValue(AuraApplication const* aurApp, uint8 mode, bool apply) const;
+    void HandleShieldBlockValuePercent(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     //  power cost
     void HandleModPowerCostPCT(AuraApplication const* aurApp, uint8 mode, bool apply) const;
     void HandleModPowerCost(AuraApplication const* aurApp, uint8 mode, bool apply) const;
@@ -335,6 +345,7 @@ public:
     void HandlePeriodicPowerBurnAuraTick(Unit* target, Unit* caster) const;
 
     // aura effect proc handlers
+    void HandleBreakableCCAuraProc(AuraApplication* aurApp, ProcEventInfo& eventInfo);
     void HandleProcTriggerSpellAuraProc(AuraApplication* aurApp, ProcEventInfo& eventInfo);
     void HandleProcTriggerSpellWithValueAuraProc(AuraApplication* aurApp, ProcEventInfo& eventInfo);
     void HandleProcTriggerDamageAuraProc(AuraApplication* aurApp, ProcEventInfo& eventInfo);
@@ -348,55 +359,43 @@ namespace Acore
     class AbsorbAuraOrderPred
     {
     public:
-        AbsorbAuraOrderPred() { }
-        bool operator() (AuraEffect* aurEffA, AuraEffect* aurEffB) const
+        AbsorbAuraOrderPred() = default;
+        bool operator()(AuraEffect const* aurEffA, AuraEffect const* aurEffB) const
         {
-            SpellInfo const* spellProtoA = aurEffA->GetSpellInfo();
-            SpellInfo const* spellProtoB = aurEffB->GetSpellInfo();
+            return GetPriority(aurEffA->GetSpellInfo()) < GetPriority(aurEffB->GetSpellInfo());
+        }
 
+    private:
+        static uint8 GetPriority(SpellInfo const* spellProto)
+        {
             // Wards
-            if ((spellProtoA->SpellFamilyName == SPELLFAMILY_MAGE) ||
-                    (spellProtoA->SpellFamilyName == SPELLFAMILY_WARLOCK))
-                if (spellProtoA->GetCategory() == 56)
-                    return true;
-            if ((spellProtoB->SpellFamilyName == SPELLFAMILY_MAGE) ||
-                    (spellProtoB->SpellFamilyName == SPELLFAMILY_WARLOCK))
-                if (spellProtoB->GetCategory() == 56)
-                    return false;
+            if ((spellProto->SpellFamilyName == SPELLFAMILY_MAGE ||
+                 spellProto->SpellFamilyName == SPELLFAMILY_WARLOCK) &&
+                spellProto->GetCategory() == 56)
+                return 0;
 
             // Sacred Shield
-            if (spellProtoA->Id == 58597)
-                return true;
-            if (spellProtoB->Id == 58597)
-                return false;
+            if (spellProto->Id == 58597)
+                return 1;
 
             // Fel Blossom
-            if (spellProtoA->Id == 28527)
-                return true;
-            if (spellProtoB->Id == 28527)
-                return false;
+            if (spellProto->Id == 28527)
+                return 2;
 
             // Divine Aegis
-            if (spellProtoA->Id == 47753)
-                return true;
-            if (spellProtoB->Id == 47753)
-                return false;
+            if (spellProto->Id == 47753)
+                return 3;
 
             // Ice Barrier
-            if (spellProtoA->GetCategory() == 471)
-                return true;
-            if (spellProtoB->GetCategory() == 471)
-                return false;
+            if (spellProto->GetCategory() == 471)
+                return 4;
 
             // Sacrifice
-            if ((spellProtoA->SpellFamilyName == SPELLFAMILY_WARLOCK) &&
-                    (spellProtoA->SpellIconID == 693))
-                return true;
-            if ((spellProtoB->SpellFamilyName == SPELLFAMILY_WARLOCK) &&
-                    (spellProtoB->SpellIconID == 693))
-                return false;
+            if (spellProto->SpellFamilyName == SPELLFAMILY_WARLOCK &&
+                spellProto->SpellIconID == 693)
+                return 5;
 
-            return false;
+            return 6;
         }
     };
 }

@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -20,7 +20,9 @@
 #include "DatabaseEnv.h"
 #include "Log.h"
 #include "MapMgr.h"
+#include "Player.h"
 #include "ScriptMgr.h"
+#include <algorithm>
 
 Graveyard* Graveyard::instance()
 {
@@ -46,11 +48,11 @@ void Graveyard::LoadGraveyardFromDB()
 
     do
     {
-        Field* fields = result->Fetch();
-        uint32 ID = fields[0].Get<uint32>();
-
         GraveyardStruct Graveyard;
 
+        Field* fields = result->Fetch();
+
+        Graveyard.ID = fields[0].Get<uint32>();
         Graveyard.Map = fields[1].Get<uint32>();
         Graveyard.x = fields[2].Get<float>();
         Graveyard.y = fields[3].Get<float>();
@@ -59,13 +61,13 @@ void Graveyard::LoadGraveyardFromDB()
 
         if (!Utf8toWStr(Graveyard.name, Graveyard.wnameLow))
         {
-            LOG_ERROR("sql.sql", "Wrong UTF8 name for id {} in `game_graveyard` table, ignoring.", ID);
+            LOG_ERROR("sql.sql", "Wrong UTF8 name for id {} in `game_graveyard` table, ignoring.", Graveyard.ID);
             continue;
         }
 
         wstrToLower(Graveyard.wnameLow);
 
-        _graveyardStore[ID] = Graveyard;
+        _graveyardStore[Graveyard.ID] = std::move(Graveyard);
 
         ++Count;
     } while (result->NextRow());
@@ -91,34 +93,39 @@ GraveyardStruct const* Graveyard::GetDefaultGraveyard(TeamId teamId)
         ALLIANCE_GRAVEYARD = 4, // Westfall
     };
 
-    return sGraveyard->GetGraveyard(teamId == TEAM_HORDE ? HORDE_GRAVEYARD : ALLIANCE_GRAVEYARD);
+    return GetGraveyard(teamId == TEAM_HORDE ? HORDE_GRAVEYARD : ALLIANCE_GRAVEYARD);
 }
 
-GraveyardStruct const* Graveyard::GetClosestGraveyard(Player* player, TeamId teamId, bool nearCorpse)
+GraveyardStruct const* Graveyard::GetClosestGraveyard(Player* player, TeamId teamId, bool nearCorpse, bool callHook)
 {
     uint32 graveyardOverride = 0;
-    sScriptMgr->OnBeforeChooseGraveyard(player, teamId, nearCorpse, graveyardOverride);
+    if (callHook)
+        sScriptMgr->OnPlayerBeforeChooseGraveyard(player, teamId, nearCorpse, graveyardOverride);
     if (graveyardOverride)
     {
-        return sGraveyard->GetGraveyard(graveyardOverride);
+        return GetGraveyard(graveyardOverride);
     }
 
     WorldLocation loc = player->GetWorldLocation();
-
-    if (nearCorpse)
-    {
-        loc = player->GetCorpseLocation();
-    }
-
-    uint32 mapId = loc.GetMapId();
-    float  x     = loc.GetPositionX();
-    float  y     = loc.GetPositionY();
-    float  z     = loc.GetPositionZ();
-
     uint32 zoneId = 0;
     uint32 areaId = 0;
-    player->GetZoneAndAreaId(zoneId, areaId);
 
+    if (nearCorpse && player->HasCorpse())
+    {
+        loc = player->GetCorpseLocation();
+        sMapMgr->GetZoneAndAreaId(player->GetPhaseMask(), zoneId, areaId,
+            loc.GetMapId(), loc.GetPositionX(), loc.GetPositionY(), loc.GetPositionZ());
+    }
+    else
+        player->GetZoneAndAreaId(zoneId, areaId);
+
+    return GetClosestGraveyard(loc.GetMapId(), loc.GetPositionX(), loc.GetPositionY(), loc.GetPositionZ(),
+        teamId, areaId, zoneId);
+}
+
+GraveyardStruct const* Graveyard::GetClosestGraveyard(uint32 mapId, float x, float y, float z, TeamId teamId,
+    uint32 areaId, uint32 zoneId)
+{
     if (!zoneId && !areaId)
     {
         if (z > -500)
@@ -139,21 +146,9 @@ GraveyardStruct const* Graveyard::GetClosestGraveyard(Player* player, TeamId tea
     // Fetch the graveyards linked to the areaId first, presumably the closer ones.
     GraveyardMapBounds range = GraveyardStore.equal_range(areaId);
 
-    // No graveyards linked to the area, search zone.
-    if (range.first == range.second)
-    {
+    // No friendly or neutral graveyards linked to the area, search zone.
+    if (std::none_of(range.first, range.second, [teamId](auto const& link) { return link.second.IsNeutralOrFriendlyToTeam(teamId); }))
         range = GraveyardStore.equal_range(zoneId);
-    }
-    else // Found a graveyard linked to the area, check if it's a valid one.
-    {
-        GraveyardData const& graveyardLink = range.first->second;
-
-        if (!graveyardLink.IsNeutralOrFriendlyToTeam(teamId))
-        {
-            // Not a friendly or neutral graveyard, search zone.
-            range = GraveyardStore.equal_range(zoneId);
-        }
-    }
 
     MapEntry const* map = sMapStore.LookupEntry(mapId);
 
@@ -182,7 +177,7 @@ GraveyardStruct const* Graveyard::GetClosestGraveyard(Player* player, TeamId tea
     for (; range.first != range.second; ++range.first)
     {
         GraveyardData const& graveyardLink = range.first->second;
-        GraveyardStruct const* entry = sGraveyard->GetGraveyard(graveyardLink.safeLocId);
+        GraveyardStruct const* entry = GetGraveyard(graveyardLink.safeLocId);
         if (!entry)
         {
             LOG_ERROR("sql.sql", "Table `graveyard_zone` has record for not existing `game_graveyard` table {}, skipped.", graveyardLink.safeLocId);
@@ -191,18 +186,6 @@ GraveyardStruct const* Graveyard::GetClosestGraveyard(Player* player, TeamId tea
 
         // Skip enemy faction graveyard.
         if (!graveyardLink.IsNeutralOrFriendlyToTeam(teamId))
-        {
-            continue;
-        }
-
-        // Skip Archerus graveyards if the player isn't a Death Knight.
-        enum DeathKnightGraveyards
-        {
-            GRAVEYARD_EBON_HOLD = 1369,
-            GRAVEYARD_ARCHERUS  = 1405
-        };
-
-        if (!player->IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_GRAVEYARD) && (graveyardLink.safeLocId == GRAVEYARD_EBON_HOLD || graveyardLink.safeLocId == GRAVEYARD_ARCHERUS))
         {
             continue;
         }
@@ -388,7 +371,7 @@ void Graveyard::LoadGraveyardZones()
         uint32 team = fields[2].Get<uint16>();
         TeamId teamId = team == 0 ? TEAM_NEUTRAL : (team == ALLIANCE ? TEAM_ALLIANCE : TEAM_HORDE);
 
-        GraveyardStruct const* entry = sGraveyard->GetGraveyard(safeLocId);
+        GraveyardStruct const* entry = GetGraveyard(safeLocId);
         if (!entry)
         {
             LOG_ERROR("sql.sql", "Table `graveyard_zone` has a record for not existing `game_graveyard` table {}, skipped.", safeLocId);
@@ -416,7 +399,7 @@ void Graveyard::LoadGraveyardZones()
     LOG_INFO("server.loading", " ");
 }
 
-GraveyardStruct const* Graveyard::GetGraveyard(const std::string& name) const
+GraveyardStruct const* Graveyard::GetGraveyard(std::string const& name) const
 {
     // explicit name case
     std::wstring wname;
@@ -427,7 +410,7 @@ GraveyardStruct const* Graveyard::GetGraveyard(const std::string& name) const
     wstrToLower(wname);
 
     // Alternative first GameTele what contains wnameLow as substring in case no GameTele location found
-    const GraveyardStruct* alt = nullptr;
+    GraveyardStruct const* alt = nullptr;
     for (GraveyardContainer::const_iterator itr = _graveyardStore.begin(); itr != _graveyardStore.end(); ++itr)
     {
         if (itr->second.wnameLow == wname)

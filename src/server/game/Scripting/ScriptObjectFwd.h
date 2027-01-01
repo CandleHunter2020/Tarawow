@@ -1,14 +1,14 @@
 /*
- * This file is part of the AzeerothCore Project. See AUTHORS file for Copyright information
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -24,7 +24,6 @@
 class AchievementGlobalMgr;
 class AchievementMgr;
 class ArenaTeam;
-class AuctionEntry;
 class AuctionHouseMgr;
 class AuctionHouseObject;
 class Aura;
@@ -41,7 +40,7 @@ class CreatureAI;
 class DynamicObject;
 class GameObject;
 class GameObjectAI;
-class GridMap;
+class GridTerrainData;
 class Group;
 class Guardian;
 class Guild;
@@ -67,6 +66,7 @@ class SpellCastTargets;
 class SpellInfo;
 class SpellScript;
 class TempSummon;
+class TicketMgr;
 class Transport;
 class Unit;
 class Vehicle;
@@ -91,12 +91,14 @@ enum PetType : uint8;
 enum RollVote : uint8;
 enum ShutdownExitCode : uint8;
 enum ShutdownMask : uint8;
+enum WardenActions : uint8;
 enum WeaponAttackType : uint8;
 enum WeatherState : uint32;
 
 struct AchievementCriteriaEntry;
 struct AchievementEntry;
 struct AreaTrigger;
+struct AuctionEntry;
 struct CompletedAchievementData;
 struct Condition;
 struct ConditionSourceInfo;
@@ -120,6 +122,7 @@ struct ScalingStatValuesEntry;
 struct SpellModifier;
 struct TargetInfo;
 struct VendorItem;
+struct WardenCheck;
 struct SkillLineAbilityEntry;
 
 // Dynamic linking class
@@ -133,6 +136,7 @@ struct OutdoorPvPData;
 
 namespace lfg
 {
+    class Lfg5Guids;
     struct LFGDungeonData;
 }
 

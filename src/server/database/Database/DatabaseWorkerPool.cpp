@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,6 +18,7 @@
 #include "DatabaseWorkerPool.h"
 #include "AdhocStatement.h"
 #include "CharacterDatabase.h"
+#include "Duration.h"
 #include "Errors.h"
 #include "Log.h"
 #include "LoginDatabase.h"
@@ -34,22 +35,13 @@
 #include <limits>
 #include <mysqld_error.h>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #ifdef ACORE_DEBUG
 #include <boost/stacktrace.hpp>
 #include <sstream>
 #endif
-
-class PingOperation : public SQLOperation
-{
-    //! Operation for idle delaythreads
-    bool Execute() override
-    {
-        m_conn->Ping();
-        return true;
-    }
-};
 
 template <class T>
 DatabaseWorkerPool<T>::DatabaseWorkerPool() :
@@ -91,6 +83,12 @@ uint32 DatabaseWorkerPool<T>::Open()
     LOG_INFO("sql.driver", "Opening DatabasePool '{}'. Asynchronous connections: {}, synchronous connections: {}.",
         GetDatabaseName(), _async_threads, _synch_threads);
 
+    _queue->Cancel();
+    _connections[IDX_ASYNC].clear();
+    _connections[IDX_SYNCH].clear();
+    _synchConnectionWaiter.Reset();
+    _queue->Reset();
+
     uint32 error = OpenConnections(IDX_ASYNC, _async_threads);
 
     if (error)
@@ -112,7 +110,11 @@ uint32 DatabaseWorkerPool<T>::Open()
 template <class T>
 void DatabaseWorkerPool<T>::Close()
 {
-    LOG_INFO("sql.driver", "Closing down DatabasePool '{}'.", GetDatabaseName());
+    LOG_INFO("sql.driver", "Closing down DatabasePool '{}'. Waiting for {} queries to finish...", GetDatabaseName(), _queue->Size());
+
+    // Gracefully close async query queue, worker threads will block when the destructor
+    // is called from the .clear() functions below until the queue is empty
+    _queue->Shutdown();
 
     //! Closes the actualy MySQL connection.
     _connections[IDX_ASYNC].clear();
@@ -179,7 +181,7 @@ QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
     auto connection = GetFreeConnection();
 
     ResultSet* result = connection->Query(sql);
-    connection->Unlock();
+    ReleaseConnection(connection);
 
     if (!result || !result->GetRowCount() || !result->NextRow())
     {
@@ -195,7 +197,7 @@ PreparedQueryResult DatabaseWorkerPool<T>::Query(PreparedStatement<T>* stmt)
 {
     auto connection = GetFreeConnection();
     PreparedResultSet* ret = connection->Query(stmt);
-    connection->Unlock();
+    ReleaseConnection(connection);
 
     //! Delete proxy-class. Not needed anymore
     delete stmt;
@@ -302,28 +304,49 @@ void DatabaseWorkerPool<T>::DirectCommitTransaction(SQLTransaction<T>& transacti
 
     if (!errorCode)
     {
-        connection->Unlock();      // OK, operation succesful
+        ReleaseConnection(connection);      // OK, operation succesful
+        transaction->NotifyCommitted();
         return;
     }
+
+    bool committed = false;
 
     //! Handle MySQL Errno 1213 without extending deadlock to the core itself
     /// @todo More elegant way
     if (errorCode == ER_LOCK_DEADLOCK)
     {
         //todo: handle multiple sync threads deadlocking in a similar way as async threads
-        uint8 loopBreaker = 5;
+        uint8 constexpr loopBreaker = 5;
+        Milliseconds backoff = 5ms;
 
         for (uint8 i = 0; i < loopBreaker; ++i)
         {
-            if (!connection->ExecuteTransaction(transaction))
+            std::this_thread::sleep_for(backoff);
+            backoff *= 2;
+
+            errorCode = connection->ExecuteTransaction(transaction);
+            if (!errorCode)
+            {
+                committed = true;
+                break;
+            }
+
+            if (errorCode != ER_LOCK_DEADLOCK)
                 break;
         }
+    }
+
+    if (committed)
+    {
+        ReleaseConnection(connection);
+        transaction->NotifyCommitted();
+        return;
     }
 
     //! Clean up now.
     transaction->Cleanup();
 
-    connection->Unlock();
+    ReleaseConnection(connection);
 }
 
 template <class T>
@@ -353,7 +376,7 @@ void DatabaseWorkerPool<T>::KeepAlive()
         if (connection->LockIfReady())
         {
             connection->Ping();
-            connection->Unlock();
+            ReleaseConnection(connection.get());
         }
     }
 
@@ -432,6 +455,7 @@ uint32 DatabaseWorkerPool<T>::OpenConnections(InternalIndex type, uint8 numConne
         if (uint32 error = connection->Open())
         {
             // Failed to open a connection or invalid version, abort and cleanup
+            _queue->Cancel();
             _connections[type].clear();
             return error;
         }
@@ -473,6 +497,20 @@ std::size_t DatabaseWorkerPool<T>::QueueSize() const
 }
 
 template <class T>
+void DatabaseWorkerPool<T>::InitPreparedStatementSizesForTest(std::size_t count, uint8 paramCapacity)
+{
+    _preparedStatementSize.assign(count, paramCapacity);
+}
+
+template <class T>
+SQLOperation* DatabaseWorkerPool<T>::PopQueuedOperationForTest()
+{
+    SQLOperation* op = nullptr;
+    _queue->Pop(op);
+    return op;
+}
+
+template <class T>
 T* DatabaseWorkerPool<T>::GetFreeConnection()
 {
 #ifdef ACORE_DEBUG
@@ -484,20 +522,19 @@ T* DatabaseWorkerPool<T>::GetFreeConnection()
     }
 #endif
 
-    uint8 i = 0;
-    auto const num_cons = _connections[IDX_SYNCH].size();
-    T* connection = nullptr;
-
-    //! Block forever until a connection is free
-    for (;;)
+    return _synchConnectionWaiter.Acquire(_connections[IDX_SYNCH], [](T* candidate)
     {
-        connection = _connections[IDX_SYNCH][++i % num_cons].get();
-        //! Must be matched with t->Unlock() or you will get deadlocks
-        if (connection->LockIfReady())
-            break;
-    }
+        return candidate->LockIfReady();
+    });
+}
 
-    return connection;
+template <class T>
+void DatabaseWorkerPool<T>::ReleaseConnection(T* connection)
+{
+    _synchConnectionWaiter.Release([connection]
+    {
+        connection->Unlock();
+    });
 }
 
 template <class T>
@@ -531,7 +568,7 @@ void DatabaseWorkerPool<T>::DirectExecute(std::string_view sql)
 
     T* connection = GetFreeConnection();
     connection->Execute(sql);
-    connection->Unlock();
+    ReleaseConnection(connection);
 }
 
 template <class T>
@@ -539,7 +576,7 @@ void DatabaseWorkerPool<T>::DirectExecute(PreparedStatement<T>* stmt)
 {
     T* connection = GetFreeConnection();
     connection->Execute(stmt);
-    connection->Unlock();
+    ReleaseConnection(connection);
 
     //! Delete proxy-class. Not needed anymore
     delete stmt;

@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -20,10 +20,10 @@
 
 #include "DetourNavMesh.h"
 #include "DetourNavMeshQuery.h"
-#include "MMapFactory.h"
 #include "MMapMgr.h"
 #include "MapDefines.h"
 #include "MoveSplineInitArgs.h"
+#include "Optional.h"
 #include "SharedDefines.h"
 #include <G3D/Vector3.h>
 
@@ -33,8 +33,16 @@ class WorldObject;
 // 74*4.0f=296y number_of_points*interval = max_path_len
 // this is way more than actual evade range
 // I think we can safely cut those down even more
+#ifdef MOD_PLAYERBOTS
+// Bots travel long-distance to quests; the default 74-poly cap forces
+// repeated re-pathfinding mid-route and produces partial paths short of
+// the destination. 148 covers most quest movements end-to-end.
+#define MAX_PATH_LENGTH         148
+#define MAX_POINT_PATH_LENGTH   148
+#else
 #define MAX_PATH_LENGTH         74
 #define MAX_POINT_PATH_LENGTH   74
+#endif
 
 #define SMOOTH_PATH_STEP_SIZE   4.0f
 #define SMOOTH_PATH_SLOP        0.3f
@@ -82,11 +90,23 @@ class PathGenerator
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
         void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH); }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
+        // Adjust per-terrain Detour traversal cost on the active query
+        // filter. Persists across CalculatePath calls until overwritten.
+        void SetNavTerrainCost(NavTerrain terrain, float cost)
+        {
+            _filter.setAreaCost(static_cast<uint8>(terrain), cost);
+        }
+        // Replace the active filter's exclude bitmask. Caller may pass
+        // a single NavTerrain or an OR'd combination (NavTerrain values
+        // implicitly convert through uint16).
+        void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
+        void SetSkipStartNormalization(bool skip) { _skipStartNormalization = skip; }
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }
         [[nodiscard]] G3D::Vector3 const& GetEndPosition() const { return _endPosition; }
         [[nodiscard]] G3D::Vector3 const& GetActualEndPosition() const { return _actualEndPosition; }
+        [[nodiscard]] Optional<float> GetEndGroundZ() const { return _endGroundZ; }
 
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
 
@@ -125,12 +145,15 @@ class PathGenerator
         void Clear()
         {
             _polyLength = 0;
+            _corridorReuseCount = 0;
+            _endGroundZ.reset();
             _pathPoints.clear();
         }
 
     private:
         dtPolyRef _pathPolyRefs[MAX_PATH_LENGTH];   // array of detour polygon references
         uint32 _polyLength;                         // number of polygons in the path
+        uint8 _corridorReuseCount;                  // consecutive suffix-stitch reuses since last full findPath
 
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
         PathType _type;                     // tells what kind of path this is
@@ -140,6 +163,8 @@ class PathGenerator
         bool _slopeCheck;       // when set, it skips paths with too high slopes (doesn't work with _useStraightPath)
         uint32 _pointPathLimit; // limit point path size; min(this, MAX_POINT_PATH_LENGTH)
         bool _useRaycast;       // use raycast if true for a straight line path
+        bool _skipStartNormalization; // skip start-point Z normalization when only the end point is used
+        Optional<float> _endGroundZ;  // groundZ captured while normalizing _pathPoints.back()
 
         G3D::Vector3 _startPosition;        // {x, y, z} of current location
         G3D::Vector3 _endPosition;          // {x, y, z} of the destination
@@ -164,7 +189,7 @@ class PathGenerator
         dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
 
-        void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
+        void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool allowPrefixReuse = true);
         void BuildPointPath(float const* startPoint, float const* endPoint);
         void BuildShortcut();
 

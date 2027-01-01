@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,13 +18,9 @@
 #ifndef _CHANNEL_H
 #define _CHANNEL_H
 
-#include "Common.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
-#include <list>
-#include <map>
 #include <string>
-#include <utility>
 
 class Player;
 
@@ -123,7 +119,7 @@ class ChannelRights
 {
 public:
     ChannelRights()  = default;
-    ChannelRights(const uint32& f, const uint32& d, std::string  jm, std::string  sm, std::set<uint32>  ml) : flags(f), speakDelay(d), joinMessage(std::move(jm)), speakMessage(std::move(sm)), moderators(std::move(ml)) {}
+    ChannelRights(uint32 const& f, uint32 const& d, std::string  jm, std::string  sm, std::set<uint32>  ml) : flags(f), speakDelay(d), joinMessage(std::move(jm)), speakMessage(std::move(sm)), moderators(std::move(ml)) {}
     uint32 flags{0};
     uint32 speakDelay{0};
     std::string joinMessage;
@@ -168,11 +164,11 @@ class Channel
             if (state) flags |= MEMBER_FLAG_MODERATOR;
             else flags &= ~MEMBER_FLAG_MODERATOR;
         }
-        [[nodiscard]] bool IsMuted() const { return flags & MEMBER_FLAG_MUTED; }
+        [[nodiscard]] bool IsMuted() const { return !HasFlag(MEMBER_FLAG_VOICED); }
         void SetMuted(bool state)
         {
-            if (state) flags |= MEMBER_FLAG_MUTED;
-            else flags &= ~MEMBER_FLAG_MUTED;
+            if (state) flags &= ~MEMBER_FLAG_VOICED;
+            else flags |= MEMBER_FLAG_VOICED;
         }
     private:
         bool _gmStatus = false;
@@ -185,7 +181,7 @@ public:
     [[nodiscard]] uint32 GetChannelDBId() const { return _channelDBId; }
     [[nodiscard]] bool IsConstant() const { return _channelId != 0; }
     [[nodiscard]] bool IsAnnounce() const { return _announce; }
-    [[nodiscard]] bool IsLFG() const { return GetFlags() & CHANNEL_FLAG_LFG; }
+    [[nodiscard]] bool IsLFG() const { return HasFlag(CHANNEL_FLAG_LFG); }
     [[nodiscard]] std::string const& GetPassword() const { return _password; }
     void SetPassword(std::string const& npassword) { _password = npassword; }
     [[nodiscard]] uint32 GetNumPlayers() const { return playersStore.size(); }
@@ -193,7 +189,7 @@ public:
     [[nodiscard]] bool HasFlag(uint8 flag) const { return _flags & flag; }
 
     void JoinChannel(Player* player, std::string const& pass);
-    void LeaveChannel(Player* player, bool send = true);
+    void LeaveChannel(Player* player, bool send = true, bool suspend = false);
     void KickOrBan(Player const* player, std::string const& badname, bool ban);
     void Kick(Player const* player, std::string const& badname) { KickOrBan(player, badname, false); }
     void Ban(Player const* player, std::string const& badname) { KickOrBan(player, badname, true); }
@@ -209,7 +205,7 @@ public:
     void UnsetModerator(Player const* player, std::string const& newname) { SetMode(player, newname, true, false); }
     void SetMute(Player const* player, std::string const& newname) { SetMode(player, newname, false, true); }
     void UnsetMute(Player const* player, std::string const& newname) { SetMode(player, newname, false, false); }
-    void List(Player const* player);
+    void List(Player const* player, bool isDisplay = true);
     void Announce(Player const* player);
     void Say(ObjectGuid guid, std::string const& what, uint32 lang);
     void Invite(Player const* player, std::string const& newp);
@@ -232,7 +228,7 @@ private:
     void MakeJoined(WorldPacket* data, ObjectGuid guid);                        //+ 0x00
     void MakeLeft(WorldPacket* data, ObjectGuid guid);                          //+ 0x01
     void MakeYouJoined(WorldPacket* data);                                      //+ 0x02
-    void MakeYouLeft(WorldPacket* data);                                        //+ 0x03
+    void MakeYouLeft(WorldPacket* data, bool suspend = false);                  //+ 0x03
     void MakeWrongPassword(WorldPacket* data);                                  //? 0x04
     void MakeNotMember(WorldPacket* data);                                      //? 0x05
     void MakeNotModerator(WorldPacket* data);                                   //? 0x06
@@ -240,7 +236,7 @@ private:
     void MakeOwnerChanged(WorldPacket* data, ObjectGuid guid);                  //? 0x08
     void MakePlayerNotFound(WorldPacket* data, std::string const& name);        //+ 0x09
     void MakeNotOwner(WorldPacket* data);                                       //? 0x0A
-    void MakeChannelOwner(WorldPacket* data);                                   //? 0x0B
+    void MakeChannelOwner(WorldPacket* data, WorldSession const* session);      //? 0x0B
     void MakeModeChange(WorldPacket* data, ObjectGuid guid, uint8 oldflags);    //+ 0x0C
     void MakeAnnouncementsOn(WorldPacket* data, ObjectGuid guid);               //+ 0x0D
     void MakeAnnouncementsOff(WorldPacket* data, ObjectGuid guid);              //+ 0x0E
@@ -314,6 +310,8 @@ private:
             WorldPacket data;
             MakeModeChange(&data, guid, oldFlag);
             SendToAll(&data);
+
+            FlagsNotify(pinfo.plrPtr);
         }
     }
 

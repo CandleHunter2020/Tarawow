@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -35,9 +35,11 @@ class AuraScript;
 
 class AuraApplication
 {
+    friend class Aura; // Aura::UpdateTargetMap manages paladin aura effect suppression
     friend void Unit::_ApplyAura(AuraApplication* aurApp, uint8 effMask);
     friend void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMode);
     friend void Unit::_ApplyAuraEffect(Aura* aura, uint8 effIndex);
+    friend void Unit::ModifyAuraState(AuraStateType flag, bool apply);
     friend void Unit::RemoveAura(AuraApplication* aurApp, AuraRemoveMode mode);
     friend AuraApplication* Unit::_CreateAuraApplication(Aura* aura, uint8 effMask);
 private:
@@ -48,6 +50,7 @@ private:
     uint8 _flags;                                  // Aura info flag
     uint8 _effectsToApply;                         // Used only at spell hit to determine which effect should be applied
     bool _needClientUpdate: 1;
+    bool _isApplied: 1;
 
     // xinef: stacking
     uint8 _disableMask;
@@ -64,16 +67,24 @@ public:
     uint8 GetSlot() const { return _slot; }
     uint8 GetFlags() const { return _flags; }
     uint8 GetEffectMask() const { return _flags & (AFLAG_EFF_INDEX_0 | AFLAG_EFF_INDEX_1 | AFLAG_EFF_INDEX_2); }
-    bool HasEffect(uint8 effect) const { ASSERT(effect < MAX_SPELL_EFFECTS);  return _flags & (1 << effect); }
-    bool IsPositive() const { return _flags & AFLAG_POSITIVE; }
-    bool IsSelfcasted() const { return _flags & AFLAG_CASTER; }
+    bool HasEffect(uint8 effect) const { ASSERT(effect < MAX_SPELL_EFFECTS); return (_flags & (1 << effect)) != 0; }
+    bool IsPositive() const { return (_flags & AFLAG_POSITIVE) != 0; }
+    bool IsSelfcasted() const { return (_flags & AFLAG_CASTER) != 0; }
+    bool CanBeDispelled(uint32 dispelMask, bool steal = false) const;
     uint8 GetEffectsToApply() const { return _effectsToApply; }
 
     void SetRemoveMode(AuraRemoveMode mode) { _removeMode = mode; }
     AuraRemoveMode GetRemoveMode() const {return _removeMode;}
 
-    void SetNeedClientUpdate() { _needClientUpdate = true;}
+    void SetNeedClientUpdate()
+    {
+        _needClientUpdate = true;
+        if (_slot < MAX_AURAS && _target->GetVisibleAura(_slot) == this)
+            _target->SetVisibleAuraUpdate(_slot);
+    }
     bool IsNeedClientUpdate() const { return _needClientUpdate;}
+    // Flags as the client reads them (also in party aura lists): there AFLAG_POSITIVE means "can be cancelled"
+    uint8 GetClientFlags() const;
     void BuildUpdatePacket(ByteBuffer& data, bool remove) const;
     void ClientUpdate(bool remove = false);
 
@@ -85,6 +96,7 @@ public:
 
 class Aura
 {
+    friend class AuraEffect;
     friend Aura* Unit::_TryStackingOrRefreshingExistingAura(SpellInfo const* newAura, uint8 effMask, Unit* caster, int32* baseAmount, Item* castItem, ObjectGuid casterGUID, bool noPeriodicReset);
 public:
     typedef std::map<ObjectGuid, AuraApplication*> ApplicationMap;
@@ -126,6 +138,7 @@ public:
     void Update(uint32 diff, Unit* caster);
 
     time_t GetApplyTime() const { return m_applyTime; }
+    bool HasCasterDiedSinceApply(Unit const* caster) const;
     int32 GetMaxDuration() const { return m_maxDuration; }
     void SetMaxDuration(int32 duration) { m_maxDuration = duration; }
     int32 CalcMaxDuration() const { return CalcMaxDuration(GetCaster()); }
@@ -153,12 +166,14 @@ public:
 
     uint8 GetCasterLevel() const { return m_casterLevel; }
 
+    bool HasMoreThanOneEffectForType(AuraType auraType) const;
     bool IsArea() const;
     bool IsPassive() const;
     bool IsDeathPersistent() const;
     bool IsRemovedOnShapeLost(Unit* target) const;
     bool CanBeSaved() const;
     bool IsRemoved() const { return m_isRemoved; }
+    [[nodiscard]] bool IsChanneled() const { return Channeled; }
     bool CanBeSentToClient() const;
     // Single cast aura helpers
     bool IsSingleTarget() const {return m_isSingleTarget; }
@@ -180,7 +195,7 @@ public:
     // Helpers for targets
     ApplicationMap const& GetApplicationMap() {return m_applications;}
     void GetApplicationList(std::list<AuraApplication*>& applicationList) const;
-    const AuraApplication* GetApplicationOfTarget (ObjectGuid guid) const { ApplicationMap::const_iterator itr = m_applications.find(guid); if (itr != m_applications.end()) return itr->second; return nullptr; }
+    AuraApplication const* GetApplicationOfTarget (ObjectGuid guid) const { ApplicationMap::const_iterator itr = m_applications.find(guid); if (itr != m_applications.end()) return itr->second; return nullptr; }
     AuraApplication* GetApplicationOfTarget (ObjectGuid guid) { ApplicationMap::iterator itr = m_applications.find(guid); if (itr != m_applications.end()) return itr->second; return nullptr; }
     bool IsAppliedOnTarget(ObjectGuid guid) const { return m_applications.find(guid) != m_applications.end(); }
 
@@ -188,21 +203,21 @@ public:
     void HandleAuraSpecificMods(AuraApplication const* aurApp, Unit* caster, bool apply, bool onReapply);
     bool CanBeAppliedOn(Unit* target);
     bool CheckAreaTarget(Unit* target);
-    bool CanStackWith(Aura const* checkAura, bool remove) const;
+    bool CanStackWith(Aura const* existingAura) const;
     bool IsAuraStronger(Aura const* newAura) const;
 
     // Proc system
-    // this subsystem is not yet in use - the core of it is functional, but still some research has to be done
-    // and some dependant problems fixed before it can replace old proc system (for example cooldown handling)
-    // currently proc system functionality is implemented in Unit::ProcDamageAndSpell
-    bool IsProcOnCooldown() const;
-    void AddProcCooldown(Milliseconds msec);
+    bool IsProcOnCooldown(TimePoint now) const;
+    void AddProcCooldown(TimePoint cooldownEnd);
+    void AddProcCooldown(SpellProcEntry const* procEntry, TimePoint now);
+    void ResetProcCooldown();
     bool IsUsingCharges() const { return m_isUsingCharges; }
     void SetUsingCharges(bool val) { m_isUsingCharges = val; }
-    void PrepareProcToTrigger(AuraApplication* aurApp, ProcEventInfo& eventInfo);
-    bool IsProcTriggeredOnEvent(AuraApplication* aurApp, ProcEventInfo& eventInfo) const;
+    void PrepareProcToTrigger(AuraApplication* aurApp, ProcEventInfo& eventInfo, TimePoint now);
+    uint8 GetProcEffectMask(AuraApplication* aurApp, ProcEventInfo& eventInfo, TimePoint now) const;
     float CalcProcChance(SpellProcEntry const& procEntry, ProcEventInfo& eventInfo) const;
-    void TriggerProcOnEvent(AuraApplication* aurApp, ProcEventInfo& eventInfo);
+    void TriggerProcOnEvent(uint8 procEffectMask, AuraApplication* aurApp, ProcEventInfo& eventInfo);
+    void ConsumeProcCharges(SpellProcEntry const* procEntry);
 
     // AuraScript
     void LoadScripts();
@@ -226,7 +241,7 @@ public:
 
     // Spell Proc Hooks
     bool CallScriptCheckProcHandlers(AuraApplication const* aurApp, ProcEventInfo& eventInfo);
-    bool CallScriptAfterCheckProcHandlers(AuraApplication const* aurApp, ProcEventInfo& eventInfo, bool isTriggeredAtSpellProcEvent);
+    bool CallScriptCheckEffectProcHandlers(AuraEffect const* aurEff, AuraApplication const* aurApp, ProcEventInfo& eventInfo);
     bool CallScriptPrepareProcHandlers(AuraApplication const* aurApp, ProcEventInfo& eventInfo);
     bool CallScriptProcHandlers(AuraApplication const* aurApp, ProcEventInfo& eventInfo);
     void CallScriptAfterProcHandlers(AuraApplication const* aurApp, ProcEventInfo& eventInfo);
@@ -234,6 +249,12 @@ public:
     void CallScriptAfterEffectProcHandlers(AuraEffect const* aurEff, AuraApplication const* aurApp, ProcEventInfo& eventInfo);
 
     AuraScript* GetScriptByName(std::string const& scriptName) const;
+
+    template <class Script>
+    Script* GetScript(std::string const& scriptName) const
+    {
+        return dynamic_cast<Script*>(GetScriptByName(scriptName));
+    }
 
     std::list<AuraScript*> m_loadedScripts;
 
@@ -244,6 +265,14 @@ public:
 
 private:
     void _DeleteRemovedApplications();
+    void _SetPeriodicEffect(uint8 effIndex, bool isPeriodic)
+    {
+        ASSERT(effIndex < MAX_SPELL_EFFECTS);
+        if (isPeriodic)
+            PeriodicEffectMask |= (uint8(1) << effIndex);
+        else
+            PeriodicEffectMask &= ~(uint8(1) << effIndex);
+    }
 
 protected:
     SpellInfo const* const m_spellInfo;
@@ -251,6 +280,7 @@ protected:
     ObjectGuid const m_castItemGuid;                    // it is NOT safe to keep a pointer to the item because it may get deleted
     uint32 const m_castItemEntry;                       // when deleted, we could retrieve some information from template instead
     time_t const m_applyTime;
+    Milliseconds m_refreshTime;                         // last apply or refresh, m_applyTime stays at the first one
     WorldObject* const m_owner;
 
     int32 m_maxDuration;                                // Max aura duration
@@ -261,13 +291,18 @@ protected:
     uint8 const m_casterLevel;                          // Aura level (store caster level for correct show level dep amount)
     uint8 m_procCharges;                                // Aura charges (0 for infinite)
     uint8 m_stackAmount;                                // Aura stack amount
-
-    AuraEffect* m_effects[3];
-    ApplicationMap m_applications;
+    uint8 PeriodicEffectMask;                           // Bitmask of effects with m_isPeriodic == true
 
     bool m_isRemoved: 1;
     bool m_isSingleTarget: 1;                       // true if it's a single target spell and registered at caster - can change at spell steal for example
     bool m_isUsingCharges: 1;
+    bool Channeled: 1;
+    bool HasRemovedApplications: 1;
+
+    AuraEffect* m_effects[3];
+    ApplicationMap m_applications;
+
+    TimePoint m_procCooldown;
 
 private:
     Unit::AuraApplicationList m_removedApplications;

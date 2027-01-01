@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,6 +18,7 @@
 #ifndef ACORE_DBCSTRUCTURE_H
 #define ACORE_DBCSTRUCTURE_H
 
+#include "AreaDefines.h"
 #include "DBCEnums.h"
 #include "Define.h"
 #include "Util.h"
@@ -531,7 +532,7 @@ struct AreaTableEntry
     // helpers
     [[nodiscard]] bool IsSanctuary() const
     {
-        if (mapid == 609)
+        if (mapid == MAP_EBON_HOLD)
             return true;
         return (flags & AREA_FLAG_SANCTUARY);
     }
@@ -593,7 +594,7 @@ struct BarberShopStyleEntry
     //char const*  displayNameLangMask;                     // 18
     //char const*  descriptionLang[16];                     // 19-34, all empty
     //char const*  descriptionLangMask;                     // 35
-    //float   costModifier;                                 // 36 values 1 and 0.75
+    float   costModifier;                                   // 36 hair 1, facial hair 0.75, skin 0.5
     uint32  race;                                           // 37 race
     uint32  gender;                                         // 38 0 -> male, 1 -> female
     uint32  hair_id;                                        // 39 real ID to hair/facial hair
@@ -613,6 +614,14 @@ struct BattlemasterListEntry
     //uint32 SomeLevel;                                     // 31, may be max level
 };
 
+struct CharacterFacialHairStylesEntry
+{
+    uint32 RaceID;                                          // 0
+    uint32 SexID;                                           // 1
+    uint32 VariationID;                                     // 2
+    //uint32 Geoset[5];                                     // 3-7
+};
+
 #define MAX_OUTFIT_ITEMS 24
 
 struct CharStartOutfitEntry
@@ -625,6 +634,38 @@ struct CharStartOutfitEntry
     int32 ItemId[MAX_OUTFIT_ITEMS];                         // 5-28
     //int32 ItemDisplayId[MAX_OUTFIT_ITEMS];                // 29-52 not required at server side
     //int32 ItemInventorySlot[MAX_OUTFIT_ITEMS];            // 53-76 not required at server side
+};
+
+enum CharSectionFlags
+{
+    SECTION_FLAG_PLAYER              = 0x01,
+    SECTION_FLAG_BARBER              = 0x02,
+    SECTION_FLAG_DEATH_KNIGHT        = 0x04,
+    SECTION_FLAG_NPC                 = 0x08,
+    SECTION_FLAG_DEATH_KNIGHT_SHARED = 0x10
+};
+
+enum CharSectionType
+{
+    SECTION_TYPE_SKIN           = 0,
+    SECTION_TYPE_FACE           = 1,
+    SECTION_TYPE_FACIAL_HAIR    = 2,
+    SECTION_TYPE_HAIR           = 3,
+    SECTION_TYPE_UNDERWEAR      = 4
+};
+
+struct CharSectionsEntry
+{
+    //uint32 ID;                                            // 0
+    uint32 RaceID;                                          // 1
+    uint32 SexID;                                           // 2
+    uint32 BaseSection;                                     // 3, CharSectionType
+    //char const* TextureName[3];                           // 4-6
+    uint32 Flags;                                           // 7, CharSectionFlags
+    uint32 VariationIndex;                                  // 8
+    uint32 ColorIndex;                                      // 9
+
+    [[nodiscard]] bool HasFlag(CharSectionFlags flag) const { return (Flags & flag) != 0; }
 };
 
 struct CharTitlesEntry
@@ -686,8 +727,8 @@ struct ChrRacesEntry
     uint32      TeamID;                                     // 7 (7-Alliance 1-Horde)
     // 8-11 unused
     uint32      CinematicSequence;                          // 12 id from CinematicSequences.dbc
-    //uint32    alliance;                                   // 13 faction (0 alliance, 1 horde, 2 not available?)
-    char const*       name[16];                             // 14-29 used for DBC language detection/selection
+    uint32      alliance;                                   // 13 faction (0 alliance, 1 horde, 2 not available?)
+    char const* name[16];                                   // 14-29 used for DBC language detection/selection
     // 30 string flags, unused
     //char const*       nameFemale[16];                     // 31-46, if different from base (male) case
     // 47 string flags, unused
@@ -738,14 +779,14 @@ struct CreatureDisplayInfoExtraEntry
 {
     //uint32 ID;                                            // 0
     uint32 DisplayRaceID;                                   // 1
-    //uint32 DisplaySexID;                                  // 2
+    uint32 DisplaySexID;                                    // 2
     //uint32 SkinID;                                        // 3
     //uint32 FaceID;                                        // 4
     //uint32 HairStyleID;                                   // 5
     //uint32 HairColorID;                                   // 6
     //uint32 FacialHairID;                                  // 7
     //uint32 NPCItemDisplay[11];                            // 8-18
-    //uint32 Flags;                                         // 19
+    uint32 Flags;                                           // 19
     //char const* BakeName;                                 // 20
 };
 
@@ -759,7 +800,7 @@ struct CreatureFamilyEntry
     uint32  skillLine[2];                                   // 5-6      m_skillLine
     uint32  petFoodMask;                                    // 7        m_petFoodMask
     int32   petTalentType;                                  // 8        m_petTalentType
-    // 9        m_categoryEnumID
+    int32   CategoryEnumID;                                 // 9        m_categoryEnumID
     char const*   Name[16];                                 // 10-25    m_name_lang
     // 26 string flags
     // 27       m_iconFile
@@ -902,6 +943,15 @@ struct EmotesTextEntry
     uint32  textid;
 };
 
+struct EmotesTextSoundEntry
+{
+    uint32 Id;                                              // 0
+    uint32 EmotesTextId;                                    // 1
+    uint32 RaceId;                                          // 2
+    uint32 SexId;                                           // 3, 0 male / 1 female
+    uint32 SoundId;                                         // 4
+};
+
 struct FactionEntry
 {
     uint32      ID;                                         // 0        m_ID
@@ -978,6 +1028,8 @@ struct FactionTemplateEntry
         return (hostileMask & entry.ourMask) != 0;
     }
     [[nodiscard]] bool IsHostileToPlayers() const { return (hostileMask & FACTION_MASK_PLAYER) != 0; }
+    [[nodiscard]] bool IsHostileToAlliancePlayers() const { return (hostileMask & FACTION_MASK_ALLIANCE) != 0; }
+    [[nodiscard]] bool IsHostileToHordePlayers() const { return (hostileMask & FACTION_MASK_HORDE) != 0; }
     [[nodiscard]] bool IsNeutralToAll() const
     {
         for (unsigned int i : enemyFaction)
@@ -986,6 +1038,7 @@ struct FactionTemplateEntry
         return hostileMask == 0 && friendlyMask == 0;
     }
     [[nodiscard]] bool IsContestedGuardFaction() const { return (factionFlags & FACTION_TEMPLATE_FLAG_ATTACK_PVP_ACTIVE_PLAYERS) != 0; }
+    [[nodiscard]] bool FactionRespondsToCallForHelp() const { return (factionFlags & FACTION_TEMPLATE_FLAG_RESPOND_TO_CALL_FOR_HELP) != 0; }
 };
 
 struct GameObjectArtKitEntry
@@ -1206,8 +1259,7 @@ struct ItemRandomPropertiesEntry
 {
     uint32 ID;                                                          // 0
     //char const* InternalName;                                         // 1
-    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> Enchantment;       // 2-4
-    //std::array<uint32, 2> UnusedEnchantment;                          // 5-6
+    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> Enchantment;       // 2-6
     std::array<char const*, 16> Name;                                   // 7-22
     //uint32 Name_lang_mask;                                            // 23
 };
@@ -1218,10 +1270,8 @@ struct ItemRandomSuffixEntry
     std::array<char const*, 16> Name;                                   // 1-16
     //uint32 Name_lang_mask;                                            // 17
     //char const* InternalName;                                         // 18
-    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> Enchantment;       // 19-21
-    //std::array<uint32, 2> UnusedEnchantment;                          // 22-23
-    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> AllocationPct;     // 24-26
-    //std::array<uint32, 2> UnusedAllocationPct;                        // 27-28
+    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> Enchantment;       // 19-23
+    std::array<uint32, MAX_ITEM_ENCHANTMENT_EFFECTS> AllocationPct;     // 24-28
 };
 
 #define MAX_ITEM_SET_ITEMS 10
@@ -1238,6 +1288,18 @@ struct ItemSetEntry
     uint32    items_to_triggerspell[MAX_ITEM_SET_SPELLS];   // 43-50    m_setThreshold
     uint32    required_skill_id;                            // 51       m_requiredSkill
     uint32    required_skill_value;                         // 52       m_requiredSkillRank
+};
+
+struct LFGDungeonExpansionEntry
+{
+    uint32 ID;                                              // 0
+    uint32 LfgId;                                           // 1
+    uint32 ExpansionLevel;                                  // 2
+    //uint32 RandomId;                                      // 3
+    uint32 HardLevelMin;                                    // 4
+    uint32 HardLevelMax;                                    // 5
+    //uint32 TargetLevelMin;                                // 6
+    //uint32 TargetLevelMax;                                // 7
 };
 
 struct LFGDungeonEntry
@@ -1368,7 +1430,7 @@ struct MapEntry
 
     [[nodiscard]] bool IsContinent() const
     {
-        return MapID == 0 || MapID == 1 || MapID == 530 || MapID == 571;
+        return MapID == MAP_EASTERN_KINGDOMS || MapID == MAP_KALIMDOR || MapID == MAP_OUTLAND || MapID == MAP_NORTHREND;
     }
 
     [[nodiscard]] bool IsDynamicDifficultyMap() const { return Flags & MAP_FLAG_DYNAMIC_DIFFICULTY; }
@@ -1376,7 +1438,7 @@ struct MapEntry
 
 struct MapDifficultyEntry
 {
-    //uint32      Id;                                       // 0
+    uint32      Id;                                         // 0
     uint32      MapId;                                      // 1
     uint32      Difficulty;                                 // 2 (for arenas: arena slot)
     char const*       areaTriggerText;                      // 3-18 text showed when transfer to map failed (missing requirements)
@@ -1397,14 +1459,21 @@ struct NamesReservedEntry
 {
     //uint32         ID;                                    // 0
     char const*      Pattern;                               // 1
-    //uint32         Language;                              // 2
+    int32            Language;                              // 2
 };
 
 struct NamesProfanityEntry
 {
     //uint32         ID;                                    // 0
     char const*      Pattern;                               // 1
-    //uint32         Language;                              // 2
+    int32            Language;                              // 2
+};
+
+enum OverrideSpellDataFlags : uint32
+{
+    OVERRIDE_SPELL_DATA_FLAG_ALLOW_ITEMS        = 0x00000001,
+    OVERRIDE_SPELL_DATA_FLAG_ALLOW_ATTACK       = 0x00000002,
+    OVERRIDE_SPELL_DATA_FLAG_ALLOW_OTHER_SPELLS = 0x00000004
 };
 
 #define MAX_OVERRIDE_SPELL 10
@@ -1413,7 +1482,7 @@ struct OverrideSpellDataEntry
 {
     uint32      id;                                         // 0
     uint32      spellId[MAX_OVERRIDE_SPELL];                // 1-10
-    //uint32    flags;                                      // 11
+    uint32      flags;                                      // 11
 };
 
 struct PowerDisplayEntry
@@ -1734,8 +1803,8 @@ struct SpellEntry
     uint32    PreventionType;                                       // 214      m_preventionType
     //uint32    StanceBarOrder;                                     // 215      m_stanceBarOrder not used
     std::array<float, MAX_SPELL_EFFECTS> EffectDamageMultiplier;    // 216-218  m_effectChainAmplitude
-    //uint32    MinFactionId;                                       // 219      m_minFactionID not used
-    //uint32    MinReputation;                                      // 220      m_minReputation not used
+    uint32    MinFactionId;                                         // 219      m_minFactionID
+    uint32    MinReputation;                                        // 220      m_minReputation
     //uint32    RequiredAuraVision;                                 // 221      m_requiredAuraVision not used
     std::array<uint32, 2> TotemCategory;                            // 222-223  m_requiredTotemCategoryID
     int32     AreaGroupId;                                          // 224      m_requiredAreaGroupId
@@ -1757,8 +1826,8 @@ struct SpellCastTimesEntry
 {
     uint32    ID;                                           // 0
     int32     CastTime;                                     // 1
-    //float     CastTimePerLevel;                           // 2 unsure / per skill?
-    //int32     MinCastTime;                                // 3 unsure
+    int32     CastTimePerLevel;                             // 2
+    int32     MinCastTime;                                  // 3
 };
 
 struct SpellCategoryEntry
@@ -1891,8 +1960,8 @@ struct SpellVisualEntry
     //uint32 MissileFollowGroundFlags;
     //uint32 MissileMotionId;
     //uint32 MissileTargetingKit;
-    //uint32 InstantAreaKit;
-    //uint32 ImpactAreaKit;
+    uint32 InstantAreaKit;
+    uint32 ImpactAreaKit;
     //uint32 PersistentAreaKit;
     //DBCPosition3D MissileCastOffset;
     //DBCPosition3D MissileImpactOffset;
@@ -1932,7 +2001,7 @@ struct TalentEntry
     // uint32 preReqRank[2]                                 // 17-18 not used
     uint32    addToSpellBook;                               // 19  also need disable higest ranks on reset talent tree
     //uint32  requiredSpellID;                              // 20, all 0
-    //uint64  categoryMask[2];                              // 21-22 its a 64 bit mask for pet 1<<m_categoryEnumID in CreatureFamily.dbc
+    std::array<uint32, 2> CategoryMask;                     // 21-22 pet family category bitmask
 };
 
 struct TalentTabEntry
@@ -2220,11 +2289,13 @@ struct WorldStateUI
 struct MapDifficulty
 {
     MapDifficulty()  = default;
-    MapDifficulty(uint32 _resetTime, uint32 _maxPlayers, bool _hasErrorMessage) : resetTime(_resetTime), maxPlayers(_maxPlayers), hasErrorMessage(_hasErrorMessage) {}
+    MapDifficulty(uint32 _resetTime, uint32 _maxPlayers, bool _hasErrorMessage, uint32 _id = 0)
+        : resetTime(_resetTime), maxPlayers(_maxPlayers), hasErrorMessage(_hasErrorMessage), id(_id) {}
 
     uint32 resetTime{0};
     uint32 maxPlayers{0};
     bool hasErrorMessage{false};
+    uint32 id{0};
 };
 
 struct TalentSpellPos

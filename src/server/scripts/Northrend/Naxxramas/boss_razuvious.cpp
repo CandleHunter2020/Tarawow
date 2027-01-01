@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -17,8 +17,10 @@
 
 #include "CreatureScript.h"
 #include "ScriptedCreature.h"
-#include "naxxramas.h"
 #include "SpellInfo.h"
+#include "SpellScript.h"
+#include "SpellScriptLoader.h"
+#include "naxxramas.h"
 
 enum Says
 {
@@ -33,12 +35,12 @@ enum Says
 
 enum Spells
 {
-    SPELL_UNBALANCING_STRIKE        = 26613,
-    SPELL_DISRUPTING_SHOUT_10       = 55543,
-    SPELL_DISRUPTING_SHOUT_25       = 29107,
+    SPELL_UNBALANCING_STRIKE        = 55470,
+    SPELL_DISRUPTING_SHOUT          = 55543,
     SPELL_JAGGED_KNIFE              = 55550,
     SPELL_HOPELESS                  = 29125,
-    SPELL_TAUNT                     = 29060
+    SPELL_TAUNT                     = 29060,
+    SPELL_OBEDIENCE_CHAINS          = 55520
 };
 
 enum Events
@@ -52,6 +54,7 @@ enum NPCs
 {
     NPC_DEATH_KNIGHT_UNDERSTUDY     = 16803,
     NPC_TARGET_DUMMY                = 16211,
+    NPC_OBEDIENCE_CRYSTAL           = 29912,
 };
 
 enum Actions
@@ -82,13 +85,10 @@ public:
     struct boss_razuviousAI : public BossAI
     {
         explicit boss_razuviousAI(Creature* c) : BossAI(c, BOSS_RAZUVIOUS), summons(me)
-        {
-            pInstance = me->GetInstanceScript();
-        }
+        {}
 
         EventMap events;
         SummonList summons;
-        InstanceScript* pInstance;
 
         void SpawnHelpers()
         {
@@ -209,14 +209,10 @@ public:
 
         void KilledUnit(Unit* who) override
         {
-            if (roll_chance_i(30))
-            {
-                Talk(SAY_SLAY);
-            }
-            if (who->IsPlayer() && pInstance)
-            {
-                pInstance->SetData(DATA_IMMORTAL_FAIL, 0);
-            }
+            Talk(SAY_SLAY);
+
+            if (who->IsPlayer())
+                instance->StorePersistentData(PERSISTENT_DATA_IMMORTAL_FAIL, 1);
         }
 
         void DamageTaken(Unit* who, uint32& damage, DamageEffectType, SpellSchoolMask) override
@@ -273,7 +269,7 @@ public:
                     events.Repeat(20s);
                     break;
                 case EVENT_DISRUPTING_SHOUT:
-                    me->CastSpell(me, RAID_MODE(SPELL_DISRUPTING_SHOUT_10, SPELL_DISRUPTING_SHOUT_25), false);
+                    me->CastSpell(me, SPELL_DISRUPTING_SHOUT, false);
                     events.Repeat(15s);
                     break;
                 case EVENT_JAGGED_KNIFE:
@@ -331,17 +327,16 @@ public:
             switch (action)
             {
                 case ACTION_FACE_ME:
+                {
                     scheduler.CancelGroup(GROUP_OOC_RP);
                     me->SetSheath(SHEATH_STATE_UNARMED);
                     me->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_NONE);
-                    if (InstanceScript* instance = me->GetInstanceScript())
-                    {
-                        if (Creature* creature = instance->GetCreature(DATA_RAZUVIOUS))
-                        {
-                            me->SetFacingToObject(creature);
-                        }
-                    }
+
+                    if (Creature* creature = me->GetInstanceScript()->GetCreature(DATA_RAZUVIOUS_BOSS))
+                        me->SetFacingToObject(creature);
+
                     break;
+                }
                 case ACTION_TALK:
                     Talk(SAY_DEATH_KNIGHT_UNDERSTUDY);
                     break;
@@ -360,23 +355,27 @@ public:
 
         void KilledUnit(Unit* who) override
         {
-            if (who->IsPlayer() && me->GetInstanceScript())
-            {
-                me->GetInstanceScript()->SetData(DATA_IMMORTAL_FAIL, 0);
-            }
+            if (who->IsPlayer())
+                me->GetInstanceScript()->StorePersistentData(PERSISTENT_DATA_IMMORTAL_FAIL, 1);
         }
 
         void JustEngagedWith(Unit* who) override
         {
             scheduler.CancelGroup(GROUP_OOC_RP);
-            if (InstanceScript* instance = me->GetInstanceScript())
+
+            if (Creature* creature = me->GetInstanceScript()->GetCreature(DATA_RAZUVIOUS_BOSS))
             {
-                if (Creature* creature = instance->GetCreature(DATA_RAZUVIOUS))
-                {
-                    creature->SetInCombatWithZone();
-                    creature->AI()->AttackStart(who);
-                }
+                creature->SetInCombatWithZone();
+                creature->AI()->AttackStart(who);
             }
+        }
+
+        void OnCharmed(bool apply) override
+        {
+            if (apply && !me->IsEngaged())
+                JustEngagedWith(nullptr);
+
+            ScriptedAI::OnCharmed(apply);
         }
 
         void UpdateAI(uint32 diff) override
@@ -394,8 +393,64 @@ public:
     };
 };
 
+class spell_razuvious_force_obedience : public SpellScript
+{
+    PrepareSpellScript(spell_razuvious_force_obedience);
+
+    void FilterTargets(std::list<WorldObject*>& targets)
+    {
+        targets.remove_if([](WorldObject* target) { return target->ToUnit()->IsCharmed(); });
+        if (targets.size() <= 1)
+            return;
+
+        targets.sort(Acore::ObjectDistanceOrderPred(GetCaster()));
+        targets.resize(1);
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_razuvious_force_obedience::FilterTargets, EFFECT_0, TARGET_UNIT_DEST_AREA_ENTRY);
+    }
+};
+
+class spell_razuvious_force_obedience_aura : public AuraScript
+{
+    PrepareAuraScript(spell_razuvious_force_obedience_aura);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_OBEDIENCE_CHAINS });
+    }
+
+    void AfterApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        Unit* caster = GetCaster();
+        Unit* target = GetTarget();
+        if (!caster || target->GetCharmerGUID() != caster->GetGUID())
+            return;
+
+        if (Creature* crystal = caster->FindNearestCreature(NPC_OBEDIENCE_CRYSTAL, GetSpellInfo()->GetMaxRange()))
+            crystal->CastSpell(target, SPELL_OBEDIENCE_CHAINS, true);
+    }
+
+    void AfterRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        std::list<Creature*> understudies;
+        GetTarget()->GetCreatureListWithEntryInGrid(understudies, NPC_DEATH_KNIGHT_UNDERSTUDY, 100.0f);
+        for (Creature* understudy : understudies)
+            understudy->RemoveAurasDueToSpell(SPELL_OBEDIENCE_CHAINS);
+    }
+
+    void Register() override
+    {
+        AfterEffectApply += AuraEffectApplyFn(spell_razuvious_force_obedience_aura::AfterApply, EFFECT_0, SPELL_AURA_MOD_POSSESS, AURA_EFFECT_HANDLE_REAL);
+        AfterEffectRemove += AuraEffectRemoveFn(spell_razuvious_force_obedience_aura::AfterRemove, EFFECT_0, SPELL_AURA_MOD_POSSESS, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
 void AddSC_boss_razuvious()
 {
     new boss_razuvious();
     new boss_razuvious_minion();
+    RegisterSpellAndAuraScriptPair(spell_razuvious_force_obedience, spell_razuvious_force_obedience_aura);
 }

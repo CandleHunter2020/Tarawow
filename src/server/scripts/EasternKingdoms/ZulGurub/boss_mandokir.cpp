@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -80,7 +80,7 @@ enum Misc
 
     MODEL_OHGAN_MOUNT         = 15271,
     PATH_MANDOKIR             = 492861,
-    POINT_MANDOKIR_END        = 24,
+    POINT_MANDOKIR_END        = 25,
     CHAINED_SPIRIT_COUNT      = 20,
     ACTION_CHARGE             = 1
 };
@@ -156,7 +156,7 @@ public:
             killCount = 0;
             if (me->GetPositionZ() > 140.0f)
             {
-                events.ScheduleEvent(EVENT_CHECK_START, 1000);
+                events.ScheduleEvent(EVENT_CHECK_START, 1s);
                 if (Creature* speaker = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_VILEBRANCH_SPEAKER)))
                 {
                     if (!speaker->IsAlive())
@@ -185,9 +185,9 @@ public:
             instance->SaveToDB();
         }
 
-        void JustEngagedWith(Unit* /*who*/) override
+        void JustEngagedWith(Unit* who) override
         {
-            _JustEngagedWith();
+            _JustEngagedWith(who);
             events.ScheduleEvent(EVENT_OVERPOWER, 1s);
             events.ScheduleEvent(EVENT_MORTAL_STRIKE, 14s, 28s);
             events.ScheduleEvent(EVENT_WHIRLWIND, 24s, 30s);
@@ -250,11 +250,11 @@ public:
             }
         }
 
-        void SetGUID(ObjectGuid const guid, int32 type) override
+        void SetGUID(ObjectGuid const& guid, int32 type) override
         {
             if (type == ACTION_CHARGE)
             {
-                if (_chargeTarget.first == guid && _chargeTarget.second > 0.f)
+                if (_chargeTarget.first == guid && _chargeTarget.second)
                 {
                     if (Unit* target = ObjectAccessor::GetUnit(*me, _chargeTarget.first))
                     {
@@ -282,19 +282,35 @@ public:
             }
         }
 
-        void CalculateThreat(Unit* hatedUnit, float& threat, SpellInfo const* threatSpell) override
+        void SpellHitTarget(Unit* target, SpellInfo const* spellInfo) override
         {
-            if (_chargeTarget.first == hatedUnit->GetGUID())
-            {
-                // Do not count DOTs/HOTs
-                if (!(threatSpell && (threatSpell->HasAura(SPELL_AURA_DAMAGE_SHIELD) || threatSpell->HasAttribute(SPELL_ATTR0_CU_NO_INITIAL_THREAT))))
-                {
-                    _chargeTarget.second += threat;
-                }
-            }
+            // Retail counts only what lands once the gaze has landed, not during its cast
+            if (spellInfo->Id == SPELL_WATCH)
+                _chargeTarget = std::make_pair(target->GetGUID(), false);
         }
 
-        void DamageDealt(Unit* doneTo, uint32& damage, DamageEffectType /*damagetype*/) override
+        void SpellHit(Unit* caster, SpellInfo const* /*spellInfo*/) override
+        {
+            // Any spell of the watched player that hits him, a tick that casts a new spell included
+            if (caster && caster->GetGUID() == _chargeTarget.first)
+                _chargeTarget.second = true;
+        }
+
+        void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType damagetype,
+            SpellSchoolMask damageSchoolMask) override
+        {
+            BossAI::DamageTaken(attacker, damage, damagetype, damageSchoolMask);
+
+            if (!attacker || !damage || attacker->GetGUID() != _chargeTarget.first)
+                return;
+
+            // Melee swings and a channel aimed at him; DoT ticks and SPELL_AURA_DAMAGE_SHIELD damage are not actions
+            bool channelTick = damagetype == DOT && attacker->GetGuidValue(UNIT_FIELD_CHANNEL_OBJECT) == me->GetGUID();
+            if (damagetype == DIRECT_DAMAGE || channelTick)
+                _chargeTarget.second = true;
+        }
+
+        void DamageDealt(Unit* doneTo, uint32& damage, DamageEffectType /*damagetype*/, SpellSchoolMask /*damageSchoolMask*/) override
         {
             if (doneTo && doneTo == me->GetVictim())
             {
@@ -335,23 +351,18 @@ public:
                 return;
 
             //Make sure our attack is ready and we aren't currently casting before checking distance
+            bool mainHandSwung = false;
+
             if (me->isAttackReady())
             {
-                // xinef: prevent base and off attack in same time, delay attack at 0.2 sec
-                if (me->haveOffhandWeapon())
-                    if (me->getAttackTimer(OFF_ATTACK) < ATTACK_DISPLAY_DELAY)
-                        me->setAttackTimer(OFF_ATTACK, ATTACK_DISPLAY_DELAY);
-
                 me->AttackerStateUpdate(victim, BASE_ATTACK, false, ignoreCasting);
                 me->resetAttackTimer();
+
+                mainHandSwung = true;
             }
 
-            if (me->haveOffhandWeapon() && me->isAttackReady(OFF_ATTACK))
+            if (me->haveOffhandWeapon() && me->isAttackReady(OFF_ATTACK) && !mainHandSwung)
             {
-                // xinef: delay main hand attack if both will hit at the same time (players code)
-                if (me->getAttackTimer(BASE_ATTACK) < ATTACK_DISPLAY_DELAY)
-                    me->setAttackTimer(BASE_ATTACK, ATTACK_DISPLAY_DELAY);
-
                 me->AttackerStateUpdate(victim, OFF_ATTACK, false, ignoreCasting);
                 me->resetAttackTimer(OFF_ATTACK);
             }
@@ -438,9 +449,9 @@ public:
                     case EVENT_WATCH_PLAYER:
                         if (Unit* player = SelectTarget(SelectTargetMethod::Random, 0, 100, true))
                         {
+                            _chargeTarget = std::make_pair(ObjectGuid::Empty, false);
                             DoCast(player, SPELL_WATCH);
                             Talk(SAY_WATCH, player);
-                            _chargeTarget = std::make_pair(player->GetGUID(), 0.f);
                         }
                         events.ScheduleEvent(EVENT_WATCH_PLAYER, 12s, 24s);
                         break;
@@ -470,10 +481,10 @@ public:
                     case EVENT_CLEAVE:
                         {
                             std::list<Unit*> meleeRangeTargets;
-                            auto i = me->GetThreatMgr().GetThreatList().begin();
-                            for (; i != me->GetThreatMgr().GetThreatList().end(); ++i)
+                            auto i = me->GetThreatMgr().GetUnsortedThreatList().begin();
+                            for (; i != me->GetThreatMgr().GetUnsortedThreatList().end(); ++i)
                             {
-                                Unit* target = (*i)->getTarget();
+                                Unit* target = (*i)->GetVictim();
                                 if (me->IsWithinMeleeRange(target))
                                 {
                                     meleeRangeTargets.push_back(target);
@@ -502,7 +513,7 @@ public:
         uint8 killCount;
         ObjectGuid reviveGUID;
         bool _useExecute;
-        std::pair<ObjectGuid, float> _chargeTarget;
+        std::pair<ObjectGuid, bool> _chargeTarget;
     };
 
     CreatureAI* GetAI(Creature* creature) const override
@@ -564,7 +575,7 @@ public:
             RevivePlayer(victim, reviveGUID);
         }
 
-        void SetGUID(ObjectGuid const guid, int32 /*type = 0 */) override
+        void SetGUID(ObjectGuid const& guid, int32 /*type = 0 */) override
         {
             reviveGUID = guid;
         }
@@ -612,7 +623,7 @@ public:
         revivePlayerGUID.Clear();
     }
 
-    void SetGUID(ObjectGuid const guid, int32 /*id*/) override
+    void SetGUID(ObjectGuid const& guid, int32 /*id*/) override
     {
         revivePlayerGUID = guid;
     }
@@ -641,7 +652,7 @@ public:
             {
                 DoCast(target, SPELL_REVIVE);
             }
-            me->DespawnOrUnsummon(1000);
+            me->DespawnOrUnsummon(1s);
         }
     }
 
@@ -710,44 +721,33 @@ private:
     InstanceScript* instance;
 };
 
-class spell_threatening_gaze : public SpellScriptLoader
+class spell_threatening_gaze_aura : public AuraScript
 {
-public:
-    spell_threatening_gaze() : SpellScriptLoader("spell_threatening_gaze") { }
+    PrepareAuraScript(spell_threatening_gaze_aura);
 
-    class spell_threatening_gaze_AuraScript : public AuraScript
+    void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
     {
-        PrepareAuraScript(spell_threatening_gaze_AuraScript);
-
-        void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+        if (GetTargetApplication()->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE)
         {
-            if (GetTargetApplication()->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE)
+            if (Unit* target = GetTarget())
             {
-                if (Unit* target = GetTarget())
+                if (Unit* caster = GetCaster())
                 {
-                    if (Unit* caster = GetCaster())
+                    if (Creature* cCaster = caster->ToCreature())
                     {
-                        if (Creature* cCaster = caster->ToCreature())
+                        if (cCaster->IsAIEnabled)
                         {
-                            if (cCaster->IsAIEnabled)
-                            {
-                                cCaster->AI()->SetGUID(target->GetGUID(), ACTION_CHARGE);
-                            }
+                            cCaster->AI()->SetGUID(target->GetGUID(), ACTION_CHARGE);
                         }
                     }
                 }
             }
         }
+    }
 
-        void Register() override
-        {
-            OnEffectRemove += AuraEffectRemoveFn(spell_threatening_gaze_AuraScript::OnRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
-        }
-    };
-
-    AuraScript* GetAuraScript() const override
+    void Register() override
     {
-        return new spell_threatening_gaze_AuraScript();
+        OnEffectRemove += AuraEffectRemoveFn(spell_threatening_gaze_aura::OnRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
     }
 };
 
@@ -798,7 +798,7 @@ void AddSC_boss_mandokir()
     new npc_ohgan();
     RegisterZulGurubCreatureAI(npc_chained_spirit);
     RegisterZulGurubCreatureAI(npc_vilebranch_speaker);
-    new spell_threatening_gaze();
+    RegisterSpellScript(spell_threatening_gaze_aura);
     RegisterSpellScript(spell_mandokir_charge);
     RegisterSpellScript(spell_threatening_gaze_charge);
 }

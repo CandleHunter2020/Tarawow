@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -20,26 +20,123 @@
 #include "DetourCommon.h"
 #include "Geometry.h"
 #include "Log.h"
-#include "MMapFactory.h"
 #include "MMapMgr.h"
 #include "Map.h"
 #include "Metric.h"
+#include "Player.h"
+#include "WorldSession.h"
+
+// Blades Edge Arena Ropes normalization
+namespace
+{
+    constexpr float BLADE_EDGE_ROPE_SNAP_DIST = 1.5f;
+    constexpr float BLADE_EDGE_ROPE_SNAP_DIST2 = BLADE_EDGE_ROPE_SNAP_DIST * BLADE_EDGE_ROPE_SNAP_DIST;
+
+    struct BladeEdgeArenaRope
+    {
+        G3D::Vector3 Start;
+        G3D::Vector3 End;
+        float Sag;
+    };
+
+    static const std::array<BladeEdgeArenaRope, 2> BladeEdgeArenaRopes =
+    {{
+        {
+            {6243.1523f, 267.53094f, 10.929295f},
+            {6245.9717f, 271.29346f, 10.879172f},
+            0.43f
+        },
+        {
+            {6234.3213f, 256.29733f, 11.002348f},
+            {6231.3247f, 252.58781f, 10.976968f},
+            0.46f
+        }
+    }};
+
+    bool IsOutsideExpandedXYBounds(G3D::Vector3 const& point, BladeEdgeArenaRope const& rope)
+    {
+        float const minX = std::min(rope.Start.x, rope.End.x) - BLADE_EDGE_ROPE_SNAP_DIST;
+        float const maxX = std::max(rope.Start.x, rope.End.x) + BLADE_EDGE_ROPE_SNAP_DIST;
+        float const minY = std::min(rope.Start.y, rope.End.y) - BLADE_EDGE_ROPE_SNAP_DIST;
+        float const maxY = std::max(rope.Start.y, rope.End.y) + BLADE_EDGE_ROPE_SNAP_DIST;
+
+        return point.x < minX || point.x > maxX || point.y < minY || point.y > maxY;
+    }
+
+    bool GetClosestPointOnBladeEdgeArenaRope(G3D::Vector3 const& point, BladeEdgeArenaRope const& rope, G3D::Vector3& closestPoint)
+    {
+        G3D::Vector3 const ropeVector = rope.End - rope.Start;
+
+        float const ropeLength2XY = ropeVector.x * ropeVector.x + ropeVector.y * ropeVector.y;
+        if (ropeLength2XY < 0.00001f)
+            return false;
+
+        G3D::Vector3 const pointVector = point - rope.Start;
+
+        float t = (pointVector.x * ropeVector.x + pointVector.y * ropeVector.y) / ropeLength2XY;
+        t = std::clamp(t, 0.0f, 1.0f);
+
+        float const closestX = rope.Start.x + ropeVector.x * t;
+        float const closestY = rope.Start.y + ropeVector.y * t;
+
+        float const dx = point.x - closestX;
+        float const dy = point.y - closestY;
+
+        // If the point is already too far in XY, it cannot be within the 3D snap radius.
+        if (dx * dx + dy * dy >= BLADE_EDGE_ROPE_SNAP_DIST2)
+            return false;
+
+        float const linearZ = rope.Start.z + (rope.End.z - rope.Start.z) * t;
+        float const sagZ = rope.Sag * std::sin(M_PI * t);
+
+        closestPoint = { closestX, closestY, linearZ - sagZ };
+        return true;
+    }
+
+    bool TrySnapToBladeEdgeArenaRope(G3D::Vector3& point)
+    {
+        bool snapped = false;
+        float bestDist2 = BLADE_EDGE_ROPE_SNAP_DIST2;
+        G3D::Vector3 bestPoint;
+
+        for (BladeEdgeArenaRope const& rope : BladeEdgeArenaRopes)
+        {
+            if (IsOutsideExpandedXYBounds(point, rope))
+                continue;
+
+            G3D::Vector3 closestPoint;
+            if (!GetClosestPointOnBladeEdgeArenaRope(point, rope, closestPoint))
+                continue;
+
+            float const dist2 = (point - closestPoint).squaredLength();
+            if (dist2 < bestDist2)
+            {
+                bestDist2 = dist2;
+                bestPoint = closestPoint;
+                snapped = true;
+            }
+        }
+
+        if (snapped)
+            point = bestPoint;
+
+        return snapped;
+    }
+}
 
  ////////////////// PathGenerator //////////////////
 PathGenerator::PathGenerator(WorldObject const* owner) :
-    _polyLength(0), _type(PATHFIND_BLANK), _useStraightPath(false), _forceDestination(false),
-    _slopeCheck(false), _pointPathLimit(MAX_POINT_PATH_LENGTH), _useRaycast(false),
-    _endPosition(G3D::Vector3::zero()), _source(owner), _navMesh(nullptr),
-    _navMeshQuery(nullptr)
+    _polyLength(0), _corridorReuseCount(0), _type(PATHFIND_BLANK), _useStraightPath(false),
+    _forceDestination(false), _slopeCheck(false), _pointPathLimit(MAX_POINT_PATH_LENGTH),
+    _useRaycast(false), _skipStartNormalization(false), _endPosition(G3D::Vector3::zero()),
+    _source(owner), _navMesh(nullptr), _navMeshQuery(nullptr)
 {
     memset(_pathPolyRefs, 0, sizeof(_pathPolyRefs));
 
-    uint32 mapId = _source->GetMapId();
-    //if (DisableMgr::IsPathfindingEnabled(_sourceUnit->FindMap()))
+    //if (sDisableMgr->IsPathfindingEnabled(_sourceUnit->FindMap()))
     {
-        MMAP::MMapMgr* mmap = MMAP::MMapFactory::createOrGetMMapMgr();
-        _navMesh = mmap->GetNavMesh(mapId);
-        _navMeshQuery = mmap->GetNavMeshQuery(mapId, _source->GetInstanceId());
+        _navMesh = _source->GetMap()->GetMapCollisionData().GetMMapData().GetNavMesh();
+        _navMeshQuery = _source->GetMap()->GetMapCollisionData().GetMMapData().GetNavMeshQuery();
     }
 
     CreateFilter();
@@ -64,7 +161,11 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
 
     METRIC_DETAILED_EVENT("mmap_events", "CalculatePath", "");
 
+    constexpr float CORRIDOR_REUSE_MAX_END_DELTA_SQ = 15.0f * 15.0f;
+
     G3D::Vector3 dest(destX, destY, destZ);
+    bool const allowPrefixReuse = _polyLength > 0 && !_useRaycast
+        && (dest - _endPosition).squaredLength() <= CORRIDOR_REUSE_MAX_END_DELTA_SQ;
     SetEndPosition(dest);
 
     G3D::Vector3 start(x, y, z);
@@ -85,7 +186,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
 
     UpdateFilter();
 
-    BuildPolyPath(start, dest);
+    BuildPolyPath(start, dest, allowPrefixReuse);
     return true;
 }
 
@@ -100,7 +201,11 @@ dtPolyRef PathGenerator::GetPathPolyByPosition(dtPolyRef const* polyPath, uint32
     for (uint32 i = 0; i < polyPathSize; ++i)
     {
         float closestPoint[VERTEX_SIZE];
-        if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(polyPath[i], point, closestPoint, nullptr)))
+        bool posOverPoly = false;
+        if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(polyPath[i], point, closestPoint, &posOverPoly)))
+            continue;
+
+        if (!posOverPoly)
             continue;
 
         float d = dtVdistSqr(point, closestPoint);
@@ -159,9 +264,12 @@ dtPolyRef PathGenerator::GetPolyByLocation(float const* point, float* distance) 
     return INVALID_POLYREF;
 }
 
-void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
+void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool allowPrefixReuse)
 {
     // *** getting start/end poly logic ***
+
+    bool const prevPathReusable = (_type & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH | PATHFIND_SHORTCUT
+        | PATHFIND_SHORT | PATHFIND_NOT_USING_PATH)) == 0;
 
     float distToStartPoly, distToEndPoly;
     float startPoint[VERTEX_SIZE] = { startPos.y, startPos.z, startPos.x };
@@ -211,8 +319,8 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
     {
         bool buildShortcut = false;
 
-        auto liquidDataStart = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), startPos.x, startPos.y, startPos.z, _source->GetCollisionHeight(), MAP_ALL_LIQUIDS);
-        auto liquidDataEnd = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), endPos.x, endPos.y, endPos.z, _source->GetCollisionHeight(), MAP_ALL_LIQUIDS);
+        auto liquidDataStart = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), startPos.x, startPos.y, startPos.z, _source->GetCollisionHeight(), {});
+        auto liquidDataEnd = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), endPos.x, endPos.y, endPos.z, _source->GetCollisionHeight(), {});
 
         bool startUnderWaterEndInWater = liquidDataStart.Status == LIQUID_MAP_UNDER_WATER &&
                                          (liquidDataEnd.Status & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
@@ -264,6 +372,7 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
     {
         _pathPolyRefs[0] = startPoly;
         _polyLength = 1;
+        _corridorReuseCount = 0;
 
         if (startFarFromPoly || endFarFromPoly)
         {
@@ -285,7 +394,7 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
     uint32 pathStartIndex = 0;
     uint32 pathEndIndex = 0;
 
-    if (_polyLength)
+    if (_polyLength && !_useRaycast && prevPathReusable)
     {
         for (; pathStartIndex < _polyLength; ++pathStartIndex)
         {
@@ -302,16 +411,35 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
             }
         }
 
-        for (pathEndIndex = _polyLength - 1; pathEndIndex > pathStartIndex; --pathEndIndex)
+        if (startPolyFound)
         {
-            if (_pathPolyRefs[pathEndIndex] == endPoly)
+            for (pathEndIndex = _polyLength - 1; pathEndIndex > pathStartIndex; --pathEndIndex)
             {
-                endPolyFound = true;
-                break;
+                if (_pathPolyRefs[pathEndIndex] == endPoly)
+                {
+                    endPolyFound = true;
+                    break;
+                }
+            }
+
+            // If endPoly lies behind startPoly on the old corridor (e.g. target ran past chaser),
+            // do not reuse the forward prefix.
+            if (!endPolyFound)
+            {
+                for (uint32 i = 0; i < pathStartIndex; ++i)
+                {
+                    if (_pathPolyRefs[i] == endPoly)
+                    {
+                        allowPrefixReuse = false;
+                        break;
+                    }
+                }
             }
         }
     }
 
+    constexpr uint8 MAX_CORRIDOR_PREFIX_REUSES = 4;
+    bool polyPathBuilt = false;
     if (startPolyFound && endPolyFound)
     {
         // we moved along the path and the target did not move out of our old poly-path
@@ -320,78 +448,72 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
 
         _polyLength = pathEndIndex - pathStartIndex + 1;
         memmove(_pathPolyRefs, _pathPolyRefs + pathStartIndex, _polyLength * sizeof(dtPolyRef));
+        polyPathBuilt = true;
     }
-    else if (startPolyFound && !endPolyFound)
+    else if (startPolyFound && !endPolyFound && allowPrefixReuse && _corridorReuseCount < MAX_CORRIDOR_PREFIX_REUSES)
     {
         // we are moving on the old path but target moved out
-        // so we have atleast part of poly-path ready
+        // so we have at least part of poly-path ready
+        uint32 const remainingLength = _polyLength - pathStartIndex;
 
-        _polyLength -= pathStartIndex;
-
-        // try to adjust the suffix of the path instead of recalculating entire length
-        // at given interval the target cannot get too far from its last location
-        // thus we have less poly to cover
-        // sub-path of optimal path is optimal
-
-    // take ~80% of the original length
-        /// @todo play with the values here
-        uint32 prefixPolyLength = uint32(_polyLength * 0.8f + 0.5f);
-        memmove(_pathPolyRefs, _pathPolyRefs + pathStartIndex, prefixPolyLength * sizeof(dtPolyRef));
-
-        dtPolyRef suffixStartPoly = _pathPolyRefs[prefixPolyLength - 1];
-
-        // we need any point on our suffix start poly to generate poly-path, so we need last poly in prefix data
-        float suffixEndPoint[VERTEX_SIZE];
-        if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr)))
+        // take ~80% of the remaining corridor length
+        uint32 prefixPolyLength = uint32(remainingLength * 0.8f + 0.5f);
+        if (prefixPolyLength >= 1 && prefixPolyLength < MAX_PATH_LENGTH)
         {
-            // we can hit offmesh connection as last poly - closestPointOnPoly() don't like that
-            // try to recover by using prev polyref
-            --prefixPolyLength;
-            suffixStartPoly = _pathPolyRefs[prefixPolyLength - 1];
-            if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr)))
+            dtPolyRef suffixStartPoly = _pathPolyRefs[pathStartIndex + prefixPolyLength - 1];
+
+            // we need a point on our suffix start poly to generate the suffix poly-path
+            float suffixEndPoint[VERTEX_SIZE];
+            bool haveSuffixStart = dtStatusSucceed(
+                _navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr));
+            if (!haveSuffixStart && prefixPolyLength > 1)
             {
-                // suffixStartPoly is still invalid, error state
-                BuildShortcut();
-                _type = PATHFIND_NOPATH;
-                return;
+                // we can hit an offmesh connection as last poly - closestPointOnPoly() does not accept that;
+                // try to recover by stepping back one polygon
+                --prefixPolyLength;
+                suffixStartPoly = _pathPolyRefs[pathStartIndex + prefixPolyLength - 1];
+                haveSuffixStart = dtStatusSucceed(
+                    _navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr));
+            }
+
+            if (haveSuffixStart)
+            {
+                memmove(_pathPolyRefs, _pathPolyRefs + pathStartIndex, prefixPolyLength * sizeof(dtPolyRef));
+
+                uint32 suffixPolyLength = 0;
+                dtStatus const dtResult = _navMeshQuery->findPath(
+                    suffixStartPoly,    // start polygon
+                    endPoly,            // end polygon
+                    suffixEndPoint,     // start position
+                    endPoint,           // end position
+                    &_filter,           // polygon search filter
+                    _pathPolyRefs + prefixPolyLength - 1,    // [out] path
+                    (int*)&suffixPolyLength,
+                    MAX_PATH_LENGTH - prefixPolyLength);     // max number of polygons in output path
+
+                // Fall back to a fresh full findPath if the suffix failed, did not reach endPoly,
+                // hit buffer limits, or immediately U-turned back into the kept prefix.
+                bool const suffixValid = suffixPolyLength > 0
+                    && dtStatusSucceed(dtResult)
+                    && !dtStatusDetail(dtResult, DT_BUFFER_TOO_SMALL)
+                    && !dtStatusDetail(dtResult, DT_OUT_OF_NODES)
+                    && _pathPolyRefs[prefixPolyLength + suffixPolyLength - 2] == endPoly
+                    && !(prefixPolyLength >= 2 && suffixPolyLength >= 2
+                        && _pathPolyRefs[prefixPolyLength] == _pathPolyRefs[prefixPolyLength - 2]);
+
+                if (suffixValid)
+                {
+                    _polyLength = prefixPolyLength + suffixPolyLength - 1;
+                    ++_corridorReuseCount;
+                    polyPathBuilt = true;
+                }
             }
         }
-
-        // generate suffix
-        uint32 suffixPolyLength = 0;
-
-        dtStatus dtResult;
-        if (_useRaycast)
-        {
-            BuildShortcut();
-            _type = PATHFIND_NOPATH;
-            return;
-        }
-        else
-        {
-            dtResult = _navMeshQuery->findPath(
-                suffixStartPoly,    // start polygon
-                endPoly,            // end polygon
-                suffixEndPoint,     // start position
-                endPoint,           // end position
-                &_filter,            // polygon search filter
-                _pathPolyRefs + prefixPolyLength - 1,    // [out] path
-                (int*)&suffixPolyLength,
-                MAX_PATH_LENGTH - prefixPolyLength); // max number of polygons in output path
-        }
-
-        if (!suffixPolyLength || dtStatusFailed(dtResult))
-        {
-            // this is probably an error state, but we'll leave it
-            // and hopefully recover on the next Update
-            // we still need to copy our preffix
-            LOG_ERROR("movement", "PathGenerator::BuildPolyPath: Path Build failed {}", _source->GetGUID().ToString());
-        }
-
-        // new path = prefix + suffix - overlap
-        _polyLength = prefixPolyLength + suffixPolyLength - 1;
     }
-    else
+
+    bool const reusedCorridor = polyPathBuilt;
+
+    if (!polyPathBuilt)
     {
         // either we have no path at all -> first run
         // or something went really wrong -> we aren't moving along the path to the target
@@ -515,9 +637,44 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
 
     // generate the point-path out of our up-to-date poly-path
     BuildPointPath(startPoint, endPoint);
+
+    // If a reused corridor failed point-path smoothing (e.g. FindSmoothPath looped in a stitched bend),
+    // fall back once to a fresh full findPath so corridor reuse can never downgrade a valid path.
+    if (reusedCorridor && (_type & (PATHFIND_NOPATH | PATHFIND_SHORT)))
+    {
+        Clear();
+
+        dtStatus const dtResult = _navMeshQuery->findPath(
+            startPoly,          // start polygon
+            endPoly,            // end polygon
+            startPoint,         // start position
+            endPoint,           // end position
+            &_filter,           // polygon search filter
+            _pathPolyRefs,      // [out] path
+            (int*)&_polyLength,
+            MAX_PATH_LENGTH);   // max number of polygons in output path
+
+        if (!_polyLength || dtStatusFailed(dtResult))
+        {
+            LOG_ERROR("movement", "PathGenerator::BuildPolyPath: {} Path Build failed: 0 length path",
+                _source->GetGUID().ToString());
+            BuildShortcut();
+            _type = PATHFIND_NOPATH;
+            return;
+        }
+
+        if (_pathPolyRefs[_polyLength - 1] == endPoly && !(startFarFromPoly || endFarFromPoly))
+            _type = PATHFIND_NORMAL;
+        else
+            _type = PATHFIND_INCOMPLETE;
+
+        AddFarFromPolyFlags(startFarFromPoly, endFarFromPoly);
+
+        BuildPointPath(startPoint, endPoint);
+    }
 }
 
-void PathGenerator::BuildPointPath(const float* startPoint, const float* endPoint)
+void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoint)
 {
     float pathPoints[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
     uint32 pointCount = 0;
@@ -556,7 +713,7 @@ void PathGenerator::BuildPointPath(const float* startPoint, const float* endPoin
     }
 
     // Special case with start and end positions very close to each other
-    if (_polyLength == 1 && pointCount == 1)
+    if (_polyLength == 1 && pointCount == 1 && !(dtResult & DT_SLOPE_TOO_STEEP))
     {
         // First point is start position, append end position
         dtVcopy(&pathPoints[1 * VERTEX_SIZE], endPoint);
@@ -564,6 +721,22 @@ void PathGenerator::BuildPointPath(const float* startPoint, const float* endPoin
     }
     else if (pointCount < 2 || dtStatusFailed(dtResult))
     {
+        // If its too steep, just return incomplete path.
+        if (pointCount > 0 && dtResult & DT_SLOPE_TOO_STEEP)
+        {
+            _pathPoints.resize(pointCount);
+            for (uint32 i = 0; i < pointCount; ++i)
+                _pathPoints[i] = G3D::Vector3(pathPoints[i * VERTEX_SIZE + 2], pathPoints[i * VERTEX_SIZE], pathPoints[i * VERTEX_SIZE + 1]);
+
+            NormalizePath();
+
+            // first point is always our current location - we need the next one
+            SetActualEndPosition(_pathPoints[pointCount - 1]);
+
+            _type = PathType(_type | PATHFIND_INCOMPLETE);
+            return;
+        }
+
         // only happens if pass bad data to findStraightPath or navmesh is broken
         // single point paths can be generated here
         /// @todo check the exact cases
@@ -596,6 +769,7 @@ void PathGenerator::BuildPointPath(const float* startPoint, const float* endPoin
         {
             SetActualEndPosition(GetEndPosition());
             _pathPoints[_pathPoints.size() - 1] = GetEndPosition();
+            _endGroundZ.reset();
         }
         else
         {
@@ -609,9 +783,27 @@ void PathGenerator::BuildPointPath(const float* startPoint, const float* endPoin
 
 void PathGenerator::NormalizePath()
 {
-    for (uint32 i = 0; i < _pathPoints.size(); ++i)
+    _endGroundZ.reset();
+    if (_pathPoints.empty())
+        return;
+
+    bool const snapBladeEdgeArenaRopes = _source->GetMapId() == MAP_BLADES_EDGE_ARENA;
+    std::size_t const startIndex = (_skipStartNormalization && _pathPoints.size() > 1) ? 1 : 0;
+    std::size_t const lastIndex = _pathPoints.size() - 1;
+    for (std::size_t i = startIndex; i < _pathPoints.size(); ++i)
     {
-        _source->UpdateAllowedPositionZ(_pathPoints[i].x, _pathPoints[i].y, _pathPoints[i].z);
+        G3D::Vector3& point = _pathPoints[i];
+        if (snapBladeEdgeArenaRopes && TrySnapToBladeEdgeArenaRope(point))
+            continue;
+
+        if (i == lastIndex)
+        {
+            float groundZ = VMAP_INVALID_HEIGHT_VALUE;
+            _source->UpdateAllowedPositionZ(point.x, point.y, point.z, &groundZ);
+            _endGroundZ = groundZ;
+        }
+        else
+            _source->UpdateAllowedPositionZ(point.x, point.y, point.z);
     }
 }
 
@@ -635,12 +827,13 @@ void PathGenerator::CreateFilter()
 {
     uint16 includeFlags = 0;
     uint16 excludeFlags = 0;
+    bool isHeadless = false;
 
     if (_source->IsCreature())
     {
         Creature* creature = (Creature*)_source;
         if (creature->CanWalk())
-            includeFlags |= NAV_GROUND;          // walk
+            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP);
 
         // creatures don't take environmental damage
         if (creature->CanEnterWater())
@@ -648,12 +841,31 @@ void PathGenerator::CreateFilter()
     }
     else // assume Player
     {
-        // perfect support not possible, just stay 'safe'
-        includeFlags |= (NAV_GROUND | NAV_WATER | NAV_MAGMA);
+        // Bots navigate with a stricter filter: include ground + water but exclude lava/slime and
+        // NAV_GROUND_STEEP (the 50-60deg slopes the extractor tags via modAlmostUnwalkableTriangles), so
+        // they keep off steep mountainsides and follow gentle ground/roads. Real players are unchanged and
+        // may still path across steep terrain.
+        Player const* player = _source->ToPlayer();
+        if (player && player->GetSession() && player->GetSession()->IsHeadless())
+        {
+            includeFlags |= (NAV_GROUND | NAV_WATER);
+            excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+            isHeadless = true;
+        }
+        else
+        {
+            // perfect support not possible, just stay 'safe'
+            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP | NAV_WATER | NAV_MAGMA);
+        }
     }
 
     _filter.setIncludeFlags(includeFlags);
     _filter.setExcludeFlags(excludeFlags);
+
+    // Bots bias their routes away from deep water (swim only when necessary). poly.area == poly.flags ==
+    // NavTerrain, so NAV_WATER doubles as the water area index. Real players and creatures assign no cost.
+    if (isHeadless)
+        _filter.setAreaCost(NAV_WATER, 5.0f);
 
     UpdateFilter();
 }
@@ -682,7 +894,7 @@ void PathGenerator::UpdateFilter()
 
 NavTerrain PathGenerator::GetNavTerrain(float x, float y, float z) const
 {
-    LiquidData const& liquidData = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), x, y, z, _source->GetCollisionHeight(), MAP_ALL_LIQUIDS);
+    LiquidData const& liquidData = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), x, y, z, _source->GetCollisionHeight(), {});
     if (liquidData.Status == LIQUID_MAP_NO_WATER)
         return NAV_GROUND;
 
@@ -699,7 +911,7 @@ NavTerrain PathGenerator::GetNavTerrain(float x, float y, float z) const
     }
 }
 
-bool PathGenerator::HaveTile(const G3D::Vector3& p) const
+bool PathGenerator::HaveTile(G3D::Vector3 const& p) const
 {
     int tx = -1, ty = -1;
     float point[VERTEX_SIZE] = { p.y, p.z, p.x };
@@ -884,7 +1096,9 @@ dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPo
 
         if (canCheckSlope && !IsSwimmableSegment(iterPos, steerPos) && !IsWalkableClimb(iterPos, steerPos))
         {
-            return DT_FAILURE;
+            nsmoothPath--;
+            *smoothPathSize = nsmoothPath;
+            return DT_FAILURE | DT_SLOPE_TOO_STEEP;
         }
 
         // Handle end of path and off-mesh links when close enough.
@@ -1061,6 +1275,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
         {
             // whenver we find a point that is not valid anymore, simply use last valid path
             _pathPoints.resize(i + 1);
+            _endGroundZ.reset();
             return;
         }
 
@@ -1069,6 +1284,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
             // no point found that fulfills the condition
             _pathPoints[0] = _pathPoints[1];
             _pathPoints.resize(2);
+            _endGroundZ.reset();
             return;
         }
     }
@@ -1078,6 +1294,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
     // (@todo review this)
     _pathPoints[i] += (_pathPoints[i - 1] - _pathPoints[i]).direction() * (dist - (_pathPoints[i] - target).length());
     _pathPoints.resize(i + 1);
+    _endGroundZ.reset();
 }
 
 bool PathGenerator::IsInvalidDestinationZ(Unit const* target) const

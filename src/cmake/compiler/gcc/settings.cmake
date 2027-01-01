@@ -10,11 +10,6 @@
 # implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 #
 
-# Set build-directive (used in core to tell which buildtype we used)
-target_compile_definitions(acore-compile-option-interface
-  INTERFACE
-    -D_BUILD_DIRECTIVE="${CMAKE_BUILD_TYPE}")
-
 set(GCC_EXPECTED_VERSION 8.0.0)
 
 if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS GCC_EXPECTED_VERSION)
@@ -31,11 +26,14 @@ if(PLATFORM EQUAL 32)
       -mfpmath=sse)
 endif()
 
-target_compile_definitions(acore-compile-option-interface
-  INTERFACE
-    -DHAVE_SSE2
-    -D__SSE2__)
-message(STATUS "GCC: SFMT enabled, SSE2 flags forced")
+if(ACORE_SYSTEM_PROCESSOR MATCHES "x86|amd64")
+  target_compile_definitions(acore-compile-option-interface
+    INTERFACE
+      -DHAVE_SSE2
+      -D__SSE2__)
+
+  message(STATUS "GCC: SFMT enabled, SSE2 flags forced")
+endif()
 
 if( WITH_WARNINGS )
   target_compile_options(acore-warning-interface
@@ -55,6 +53,22 @@ if( WITH_COREDEBUG )
   INTERFACE
     -g3)
   message(STATUS "GCC: Debug-flags set (-g3)")
+endif()
+
+if(WITH_COVERAGE)
+  target_compile_options(acore-core-interface
+    INTERFACE
+      -fprofile-arcs
+      -ftest-coverage
+      -fno-inline
+      -fno-inline-small-functions
+      $<$<COMPILE_LANGUAGE:CXX>:-fno-default-inline>)
+
+  target_link_libraries(acore-core-interface
+    INTERFACE
+      --coverage)
+
+  message(STATUS "GCC: Enabled code coverage instrumentation")
 endif()
 
 if(BUILD_SHARED_LIBS)

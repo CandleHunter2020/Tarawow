@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -17,17 +17,20 @@
 
 #include "CreatureScript.h"
 #include "CreatureTextMgr.h"
+#include "culling_of_stratholme.h"
 #include "InstanceMapScript.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
 #include "SpellInfo.h"
 #include "TemporarySummon.h"
-#include "culling_of_stratholme.h"
+#include "WorldStateDefines.h"
+#include "WorldStatePackets.h"
+#include <algorithm>
 
 class instance_culling_of_stratholme : public InstanceMapScript
 {
 public:
-    instance_culling_of_stratholme() : InstanceMapScript("instance_culling_of_stratholme", 595) { }
+    instance_culling_of_stratholme() : InstanceMapScript("instance_culling_of_stratholme", MAP_THE_CULLING_OF_STRATHOLME) { }
 
     InstanceScript* GetInstanceScript(InstanceMap* pMap) const override
     {
@@ -40,34 +43,34 @@ public:
         {
             // Instance
             SetHeaders(DataHeader);
+            SetBossNumber(MAX_ENCOUNTERS);
+            SetPersistentDataCount(PERSISTENT_DATA_COUNT);
+            _showCrates = 0;
             _crateCount = 0;
+            _waveCount = 0;
             _showCrateTimer = 0;
             _guardianTimer = 0;
             _respawnAndReposition = false;
-            _encounterState = COS_PROGRESS_NOT_STARTED;
             _loadTimer = 0;
         }
 
-        bool IsEncounterInProgress() const override
+        void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet) override
         {
-            return false;
-        }
-
-        void FillInitialWorldStates(WorldPacket& data) override
-        {
-            data << uint32(WORLDSTATE_SHOW_CRATES) << uint32(0);
-            data << uint32(WORLDSTATE_CRATES_REVEALED) << uint32(_crateCount);
-            data << uint32(WORLDSTATE_WAVE_COUNT) << uint32(0);
-            data << uint32(WORLDSTATE_TIME_GUARDIAN) << uint32(25);
-            data << uint32(WORLDSTATE_TIME_GUARDIAN_SHOW) << uint32(0);
+            bool const showGuardian = instance->IsHeroic() && _guardianTimer > 0;
+            packet.Worldstates.reserve(5);
+            packet.Worldstates.emplace_back(WORLD_STATE_CULLING_OF_STRATHOLME_SHOW_CRATES, _showCrates);
+            packet.Worldstates.emplace_back(WORLD_STATE_CULLING_OF_STRATHOLME_CRATES_REVEALED, _crateCount);
+            packet.Worldstates.emplace_back(WORLD_STATE_CULLING_OF_STRATHOLME_WAVE_COUNT, _waveCount);
+            packet.Worldstates.emplace_back(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN,
+                showGuardian ? std::min<uint32>(_guardianTimer / (MINUTE * IN_MILLISECONDS), 25) : 25);
+            packet.Worldstates.emplace_back(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN_SHOW,
+                showGuardian ? 1 : 0);
         }
 
         void OnPlayerEnter(Player* plr) override
         {
             if (instance->GetPlayersCountExceptGMs() == 1)
                 SetData(DATA_ARTHAS_REPOSITION, 2);
-
-            EnsureGridLoaded();
 
             if (plr->getRace() != RACE_HUMAN && plr->getRace() != RACE_DWARF && plr->getRace() != RACE_GNOME)
                 plr->CastSpell(plr, ((plr->getGender() == GENDER_MALE) ? SPELL_HUMAN_MALE : SPELL_HUMAN_FEMALE), true);
@@ -79,7 +82,7 @@ public:
             {
                 case NPC_ARTHAS:
                     _arthasGUID = creature->GetGUID();
-                    if (_encounterState == COS_PROGRESS_FINISHED)
+                    if (GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT) == COS_PROGRESS_FINISHED)
                         creature->SetVisible(false);
                     else
                         Reposition(creature);
@@ -96,12 +99,12 @@ public:
             {
                 case GO_SHKAF_GATE:
                     _shkafGateGUID = go->GetGUID();
-                    if (_encounterState >= COS_PROGRESS_KILLED_EPOCH)
+                    if (GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT) >= COS_PROGRESS_KILLED_EPOCH)
                         go->SetGoState(GO_STATE_ACTIVE);
                     break;
                 case GO_EXIT_GATE:
                     _exitGateGUID = go->GetGUID();
-                    if (_encounterState == COS_PROGRESS_FINISHED)
+                    if (GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT) == COS_PROGRESS_FINISHED)
                         go->SetGoState(GO_STATE_ACTIVE);
                     break;
             }
@@ -112,30 +115,36 @@ public:
             switch (type)
             {
                 case DATA_SHOW_CRATES:
-                    DoUpdateWorldState(WORLDSTATE_SHOW_CRATES, data);
+                    _showCrates = data;
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_SHOW_CRATES, _showCrates);
                     return;
                 case DATA_SHOW_INFINITE_TIMER:
                     if (!instance->IsHeroic() || !_guardianTimer)
                         return;
-                    DoUpdateWorldState(WORLDSTATE_TIME_GUARDIAN_SHOW, data);
-                    DoUpdateWorldState(WORLDSTATE_TIME_GUARDIAN, uint32(_guardianTimer / (MINUTE * IN_MILLISECONDS)));
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN_SHOW, data);
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN, uint32(_guardianTimer / (MINUTE * IN_MILLISECONDS)));
                     if (data == 0)
                     {
                         _guardianTimer = 0;
-                        SaveToDB();
+                        StorePersistentData(PERSISTENT_DATA_GUARDIAN_TIMER, _guardianTimer);
                     }
                     else if (!_infiniteGUID)
                         instance->SummonCreature(NPC_INFINITE, EventPos[EVENT_SRC_CORRUPTOR]);
                     return;
                 case DATA_START_WAVES:
-                    DoUpdateWorldState(WORLDSTATE_WAVE_COUNT, 1);
+                    _waveCount = 1;
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_WAVE_COUNT, _waveCount);
                     if (instance->IsHeroic())
                     {
-                        DoUpdateWorldState(WORLDSTATE_TIME_GUARDIAN_SHOW, true);
+                        DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN_SHOW, true);
                         _guardianTimer = 26 * MINUTE * IN_MILLISECONDS;
                         if (!_infiniteGUID)
                             instance->SummonCreature(NPC_INFINITE, EventPos[EVENT_SRC_CORRUPTOR]);
                     }
+                    return;
+                case DATA_WAVE_COUNT:
+                    _waveCount = data;
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_WAVE_COUNT, _waveCount);
                     return;
                 case DATA_CRATE_COUNT:
                     _crateCount++;
@@ -151,11 +160,10 @@ public:
                             SetData(DATA_ARTHAS_EVENT, COS_PROGRESS_CRATES_FOUND);
                     }
 
-                    DoUpdateWorldState(WORLDSTATE_CRATES_REVEALED, _crateCount);
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_CRATES_REVEALED, _crateCount);
                     return;
                 case DATA_ARTHAS_EVENT:
-                    // Start Event
-                    _encounterState = data;
+                    StorePersistentData(PERSISTENT_DATA_ARTHAS_EVENT, data);
                     if (data == COS_PROGRESS_START_INTRO)
                     {
                         if (Creature* arthas = instance->GetCreature(_arthasGUID))
@@ -174,9 +182,6 @@ public:
                         Reposition(arthas);
                     return;
             }
-
-            if (type == DATA_ARTHAS_EVENT)
-                SaveToDB();
         }
 
         uint32 GetData(uint32 type) const override
@@ -184,9 +189,11 @@ public:
             switch (type)
             {
                 case DATA_ARTHAS_EVENT:
-                    return _encounterState;
+                    return GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT);
                 case DATA_GUARDIANTIME_EVENT:
                     return _guardianTimer;
+                case DATA_INTRO_EVENT_FINISHED:
+                    return GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT) >= COS_PROGRESS_FINISHED_INTRO ? 1 : 0;
             }
             return 0;
         }
@@ -224,7 +231,6 @@ public:
                 {
                     if (!arthas->IsAlive())
                     {
-                        EnsureGridLoaded();
                         arthas->setDeathState(DeathState::Dead);
                         arthas->Respawn();
                     }
@@ -257,7 +263,8 @@ public:
                 if (divAfter == 0)
                 {
                     _guardianTimer = 0;
-                    DoUpdateWorldState(WORLDSTATE_TIME_GUARDIAN_SHOW, 0);
+                    StorePersistentData(PERSISTENT_DATA_GUARDIAN_TIMER, _guardianTimer);
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN_SHOW, 0);
 
                     // Inform infinite we run out of time
                     if (instance->IsHeroic() && _infiniteGUID)
@@ -271,29 +278,31 @@ public:
                     else if (divAfter == 1)
                         ChromieWhisper(2);
 
-                    DoUpdateWorldState(WORLDSTATE_TIME_GUARDIAN, divAfter);
-                    SaveToDB();
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_TIME_GUARDIAN, divAfter);
+                    StorePersistentData(PERSISTENT_DATA_GUARDIAN_TIMER, _guardianTimer);
                 }
             }
         }
 
         void UpdateEventState()
         {
-            if (_encounterState > COS_PROGRESS_NOT_STARTED)
+            uint32 progress = GetPersistentData(PERSISTENT_DATA_ARTHAS_EVENT);
+            if (progress > COS_PROGRESS_NOT_STARTED)
             {
                 // Summon Chromie and global whisper
                 instance->SummonCreature(NPC_CHROMIE_MIDDLE, EventPos[EVENT_POS_CHROMIE]);
                 instance->SummonCreature(NPC_HOURGLASS, EventPos[EVENT_POS_HOURGLASS]);
 
-                if (_encounterState == COS_PROGRESS_CRATES_FOUND ||
-                        _encounterState == COS_PROGRESS_START_INTRO)
+                if (progress == COS_PROGRESS_CRATES_FOUND ||
+                        progress == COS_PROGRESS_START_INTRO)
                 {
                     ChromieWhisper(0);
 
                     // hide crates count
-                    DoUpdateWorldState(WORLDSTATE_SHOW_CRATES, 0);
+                    _showCrates = 0;
+                    DoUpdateWorldState(WORLD_STATE_CULLING_OF_STRATHOLME_SHOW_CRATES, 0);
                     _showCrateTimer = 0;
-                    _encounterState = COS_PROGRESS_CRATES_FOUND;
+                    StorePersistentData(PERSISTENT_DATA_ARTHAS_EVENT, COS_PROGRESS_CRATES_FOUND);
                 }
             }
         }
@@ -307,7 +316,7 @@ public:
                     if (Creature* cr = instance->SummonCreature(NPC_CHROMIE_MIDDLE, pos))
                     {
                         cr->SetVisible(false);
-                        cr->DespawnOrUnsummon(1000);
+                        cr->DespawnOrUnsummon(1s);
                         sCreatureTextMgr->SendChat(cr, textId, player, CHAT_MSG_ADDON, LANG_ADDON, TEXT_RANGE_MAP);
                     }
                 }
@@ -352,55 +361,12 @@ public:
             }
         }
 
-        void EnsureGridLoaded()
+        void Load(char const* data) override
         {
-            instance->LoadGrid(LeaderIntroPos1.GetPositionX(), LeaderIntroPos1.GetPositionY());
-            instance->LoadGrid(LeaderIntroPos2.GetPositionX(), LeaderIntroPos2.GetPositionY());
-            instance->LoadGrid(LeaderIntroPos3.GetPositionX(), LeaderIntroPos3.GetPositionY());
-            instance->LoadGrid(LeaderIntroPos4.GetPositionX(), LeaderIntroPos4.GetPositionY());
-            instance->LoadGrid(LeaderIntroPos5.GetPositionX(), LeaderIntroPos5.GetPositionY());
-            instance->LoadGrid(LeaderIntroPos6.GetPositionX(), LeaderIntroPos6.GetPositionY());
-        }
+            InstanceScript::Load(data);
 
-        std::string GetSaveData() override
-        {
-            OUT_SAVE_INST_DATA;
-
-            std::ostringstream saveStream;
-            saveStream << "C S " << _encounterState << ' ' << _guardianTimer;
-
-            OUT_SAVE_INST_DATA_COMPLETE;
-            return saveStream.str();
-        }
-
-        void Load(const char* in) override
-        {
-            if (!in)
-            {
-                OUT_LOAD_INST_DATA_FAIL;
-                return;
-            }
-
-            OUT_LOAD_INST_DATA(in);
-
-            char dataHead1, dataHead2;
-            uint32 data0, data1;
-
-            std::istringstream loadStream(in);
-            loadStream >> dataHead1 >> dataHead2 >> data0 >> data1;
-
-            if (dataHead1 == 'C' && dataHead2 == 'S')
-            {
-                _encounterState = data0;
-                _guardianTimer = data1;
-
-                //UpdateEventState();
-                _loadTimer++;
-            }
-            else
-                OUT_LOAD_INST_DATA_FAIL;
-
-            OUT_LOAD_INST_DATA_COMPLETE;
+            _guardianTimer = GetPersistentData(PERSISTENT_DATA_GUARDIAN_TIMER);
+            _loadTimer++;
         }
 
     private:
@@ -411,8 +377,9 @@ public:
         // GOs
         ObjectGuid _shkafGateGUID;
         ObjectGuid _exitGateGUID;
-        uint32 _encounterState;
+        uint32 _showCrates;
         uint32 _crateCount;
+        uint32 _waveCount;
         uint32 _showCrateTimer;
         uint32 _guardianTimer;
 

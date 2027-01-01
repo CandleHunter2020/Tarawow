@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,13 +16,15 @@
  */
 
 #include "CreatureScript.h"
+#include "GameObject.h"
 #include "InstanceMapScript.h"
 #include "InstanceScript.h"
-#include "SpellScriptLoader.h"
-#include "black_temple.h"
+#include "ObjectAccessor.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellScript.h"
+#include "SpellScriptLoader.h"
+#include "black_temple.h"
 
 DoorData const doorData[] =
 {
@@ -39,10 +41,15 @@ DoorData const doorData[] =
     { GO_MOTHER_SHAHRAZ_DOOR,   DATA_MOTHER_SHAHRAZ,        DOOR_TYPE_PASSAGE  },
     { GO_COUNCIL_DOOR_1,        DATA_ILLIDARI_COUNCIL,      DOOR_TYPE_ROOM     },
     { GO_COUNCIL_DOOR_2,        DATA_ILLIDARI_COUNCIL,      DOOR_TYPE_ROOM     },
-    { GO_ILLIDAN_GATE,          DATA_AKAMA_ILLIDAN,         DOOR_TYPE_PASSAGE  },
     { GO_ILLIDAN_DOOR_L,        DATA_ILLIDAN_STORMRAGE,     DOOR_TYPE_ROOM     },
     { GO_ILLIDAN_DOOR_R,        DATA_ILLIDAN_STORMRAGE,     DOOR_TYPE_ROOM     },
     { 0,                        0,                          DOOR_TYPE_ROOM     }
+};
+
+ObjectData const gameObjectData[] =
+{
+    { GO_ILLIDAN_GATE, DATA_ILLIDAN_GATE },
+    { 0,               0                 }
 };
 
 ObjectData const creatureData[] =
@@ -66,8 +73,13 @@ ObjectData const creatureData[] =
     { 0,                             0                              }
 };
 
-ObjectData const objectData[] =
+ObjectData const summonData[] =
 {
+    { NPC_BLADE_OF_AZZINOTH,     DATA_ILLIDAN_STORMRAGE  },
+    { NPC_FLAME_OF_AZZINOTH,     DATA_ILLIDAN_STORMRAGE  },
+    { NPC_PARASITIC_SHADOWFIEND, DATA_ILLIDAN_STORMRAGE  },
+    { NPC_SHADOWY_CONSTRUCT,     DATA_TERON_GOREFIEND    },
+    { NPC_ENSLAVED_SOUL,         DATA_RELIQUARY_OF_SOULS },
     { 0, 0 }
 };
 
@@ -82,14 +94,14 @@ BossBoundaryData const boundaries =
     { DATA_RELIQUARY_OF_SOULS,    new RectangleBoundary(435.9f, 660.3f, 21.2f, 229.6f)       },
     { DATA_RELIQUARY_OF_SOULS,    new ZRangeBoundary(81.8f, 148.0f)                          },
     { DATA_MOTHER_SHAHRAZ,        new RectangleBoundary(903.4f, 982.1f, 92.4f, 313.2f)       },
-    { DATA_ILLIDARI_COUNCIL,      new EllipseBoundary(Position(696.6f, 305.0f), 70.0 , 85.0) },
+    { DATA_ILLIDARI_COUNCIL,      new EllipseBoundary(Position(696.6f, 305.0f), 80.0 , 95.0) },
     { DATA_ILLIDAN_STORMRAGE,     new EllipseBoundary(Position(694.8f, 309.0f), 80.0 , 95.0) }
 };
 
 class instance_black_temple : public InstanceMapScript
 {
 public:
-    instance_black_temple() : InstanceMapScript("instance_black_temple", 564) { }
+    instance_black_temple() : InstanceMapScript("instance_black_temple", MAP_BLACK_TEMPLE) { }
 
     struct instance_black_temple_InstanceMapScript : public InstanceScript
     {
@@ -97,9 +109,11 @@ public:
         {
             SetHeaders(DataHeader);
             SetBossNumber(MAX_ENCOUNTERS);
+            SetPersistentDataCount(PERSISTENT_DATA_COUNT);
             LoadDoorData(doorData);
             LoadBossBoundaries(boundaries);
-            LoadObjectData(creatureData, objectData);
+            LoadObjectData(creatureData, gameObjectData);
+            LoadSummonData(summonData);
 
             ashtongueGUIDs.clear();
         }
@@ -108,20 +122,6 @@ public:
         {
             switch (creature->GetEntry())
             {
-                case NPC_SHADOWY_CONSTRUCT:
-                    if (Creature* teron = GetCreature(DATA_TERON_GOREFIEND))
-                        teron->AI()->JustSummoned(creature);
-                    break;
-                case NPC_ENSLAVED_SOUL:
-                    if (Creature* reliquary = GetCreature(DATA_RELIQUARY_OF_SOULS))
-                        reliquary->AI()->JustSummoned(creature);
-                    break;
-                case NPC_PARASITIC_SHADOWFIEND:
-                case NPC_BLADE_OF_AZZINOTH:
-                case NPC_FLAME_OF_AZZINOTH:
-                    if (Creature* illidan = GetCreature(DATA_ILLIDAN_STORMRAGE))
-                        illidan->AI()->JustSummoned(creature);
-                    break;
                 case NPC_ANGERED_SOUL_FRAGMENT:
                 case NPC_HUNGERING_SOUL_FRAGMENT:
                 case NPC_SUFFERING_SOUL_FRAGMENT:
@@ -148,17 +148,20 @@ public:
 
         void OnGameObjectCreate(GameObject* go) override
         {
-            // If created after Illidari Council is done, then skip Akama's event. Used for crashes/reset
+            // The gate spawns open in the DB; keep it shut until Akama's scene opens it (saved)
             if (go->GetEntry() == GO_ILLIDAN_GATE)
-            {
-                if (GetBossState(DATA_ILLIDARI_COUNCIL) == DONE)
-                {
-                    SetBossState(DATA_AKAMA_ILLIDAN, DONE);
-                    HandleGameObject(ObjectGuid::Empty, true, go);
-                }
-            }
+                HandleGameObject(ObjectGuid::Empty, GetPersistentData(PERSISTENT_DATA_ILLIDAN_GATE) == DONE, go);
 
             InstanceScript::OnGameObjectCreate(go);
+        }
+
+        uint32 GetData(uint32 type) const override
+        {
+            // Read by Akama's gossip conditions
+            if (type == DATA_ILLIDAN_GATE)
+                return GetPersistentData(PERSISTENT_DATA_ILLIDAN_GATE);
+
+            return 0;
         }
 
         bool SetBossState(uint32 type, EncounterState state) override
@@ -223,8 +226,9 @@ class spell_black_template_harpooners_mark_aura : public AuraScript
         GetUnitOwner()->GetCreaturesWithEntryInRange(creatureList, 80.0f, NPC_DRAGON_TURTLE);
         for (std::list<Creature*>::const_iterator itr = creatureList.begin(); itr != creatureList.end(); ++itr)
         {
-            (*itr)->TauntApply(GetUnitOwner());
             (*itr)->AddThreat(GetUnitOwner(), 10000000.0f);
+            if ((*itr)->AI())
+                (*itr)->AI()->AttackStart(GetUnitOwner());
             _turtleSet.insert((*itr)->GetGUID());
         }
     }
@@ -234,7 +238,6 @@ class spell_black_template_harpooners_mark_aura : public AuraScript
         for (ObjectGuid const& guid : _turtleSet)
             if (Creature* turtle = ObjectAccessor::GetCreature(*GetUnitOwner(), guid))
             {
-                turtle->TauntFadeOut(GetUnitOwner());
                 turtle->AddThreat(GetUnitOwner(), -10000000.0f);
             }
     }
@@ -454,29 +457,6 @@ class spell_black_temple_curse_of_vitality_aura : public AuraScript
     }
 };
 
-class spell_black_temple_dementia_aura : public AuraScript
-{
-    PrepareAuraScript(spell_black_temple_dementia_aura);
-
-    bool Validate(SpellInfo const* /*spellInfo*/) override
-    {
-        return ValidateSpellInfo({ SPELL_DEMENTIA1, SPELL_DEMENTIA2 });
-    }
-
-    void OnPeriodic(AuraEffect const*  /*aurEff*/)
-    {
-        if (roll_chance_i(50))
-            GetTarget()->CastSpell(GetTarget(), SPELL_DEMENTIA1, true);
-        else
-            GetTarget()->CastSpell(GetTarget(), SPELL_DEMENTIA2, true);
-    }
-
-    void Register() override
-    {
-        OnEffectPeriodic += AuraEffectPeriodicFn(spell_black_temple_dementia_aura::OnPeriodic, EFFECT_0, SPELL_AURA_PERIODIC_DUMMY);
-    }
-};
-
 // 39649 - Summon Shadowfiends
 class spell_black_temple_summon_shadowfiends : public SpellScript
 {
@@ -533,7 +513,6 @@ void AddSC_instance_black_temple()
     RegisterSpellScript(spell_black_temple_bloodbolt);
     RegisterSpellScript(spell_black_temple_consuming_strikes_aura);
     RegisterSpellScript(spell_black_temple_curse_of_vitality_aura);
-    RegisterSpellScript(spell_black_temple_dementia_aura);
     RegisterSpellScript(spell_black_temple_summon_shadowfiends);
     RegisterSpellScript(spell_black_temple_l5_arcane_charge);
 }

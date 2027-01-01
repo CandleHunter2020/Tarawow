@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -20,6 +20,7 @@
 
 #include "Battleground.h"
 #include "BattlegroundScore.h"
+#include "WorldStateDefines.h"
 
 #define BG_SA_FLAG_AMOUNT           3
 #define BG_SA_DEMOLISHER_AMOUNT     4
@@ -40,35 +41,6 @@ enum BG_SA_GateState
     BG_SA_GATE_OK           = 1,
     BG_SA_GATE_DAMAGED      = 2,
     BG_SA_GATE_DESTROYED    = 3
-};
-
-enum BG_SA_WorldStates
-{
-    BG_SA_TIMER_MINS                = 3559,
-    BG_SA_TIMER_SEC_TENS            = 3560,
-    BG_SA_TIMER_SEC_DECS            = 3561,
-    BG_SA_ALLY_ATTACKS              = 4352,
-    BG_SA_HORDE_ATTACKS             = 4353,
-    BG_SA_PURPLE_GATEWS             = 3614,
-    BG_SA_RED_GATEWS                = 3617,
-    BG_SA_BLUE_GATEWS               = 3620,
-    BG_SA_GREEN_GATEWS              = 3623,
-    BG_SA_YELLOW_GATEWS             = 3638,
-    BG_SA_ANCIENT_GATEWS            = 3849,
-    BG_SA_LEFT_GY_ALLIANCE          = 3635,
-    BG_SA_RIGHT_GY_ALLIANCE         = 3636,
-    BG_SA_CENTER_GY_ALLIANCE        = 3637,
-    BG_SA_RIGHT_ATT_TOKEN_ALL       = 3627,
-    BG_SA_LEFT_ATT_TOKEN_ALL        = 3626,
-    BG_SA_LEFT_ATT_TOKEN_HRD        = 3629,
-    BG_SA_RIGHT_ATT_TOKEN_HRD       = 3628,
-    BG_SA_HORDE_DEFENCE_TOKEN       = 3631,
-    BG_SA_ALLIANCE_DEFENCE_TOKEN    = 3630,
-    BG_SA_RIGHT_GY_HORDE            = 3632,
-    BG_SA_LEFT_GY_HORDE             = 3633,
-    BG_SA_CENTER_GY_HORDE           = 3634,
-    BG_SA_BONUS_TIMER               = 0xdf3,
-    BG_SA_ENABLE_TIMER              = 3564,
 };
 
 enum npc
@@ -223,7 +195,7 @@ float const BG_SA_ObjSpawnlocs[BG_SA_MAXOBJ][4] =
     { 1227.667f, -212.555f, 55.372f, 0.5023f },
     { 1214.681f, 81.21f, 53.413f, 5.745f },
     { 878.555f, -108.2f, 117.845f, 0.0f },
-    { 836.5f, -108.8f, 120.219f, 0.0f },
+    { 837.0653076171875f, -107.536727905273437f, 127.0248489379882812f, 4.468043327331542968f }, // VerifiedBuild 46158
     // Ships
     { 2679.696777f, -826.891235f, 3.712860f, 5.78367f}, //rot2 1 rot3 0.0002f
     { 2574.003662f, 981.261475f, 2.603424f, 0.807696f},
@@ -388,11 +360,11 @@ const uint32 BG_SA_GYEntries[BG_SA_MAX_GY] =
 
 float const BG_SA_GYOrientation[BG_SA_MAX_GY] =
 {
-    6.202f,
+    6.202f, // beach GY
+    6.148f, // defender last GY
     1.926f, // right capturable GY
     3.917f, // left capturable GY
     3.104f, // center, capturable
-    6.148f, // defender last GY
 };
 
 enum BG_SA_BroadcastTexts
@@ -422,6 +394,9 @@ const float SOTADefPortalDest[5][4] =
 struct BattlegroundSAScore final : public BattlegroundScore
 {
     friend class BattlegroundSA;
+
+    [[nodiscard]] uint32 GetDemolishersDestroyed() const { return DemolishersDestroyed; }
+    [[nodiscard]] uint32 GetGatesDestroyed() const { return GatesDestroyed; }
 
 protected:
     BattlegroundSAScore(ObjectGuid playerGuid) : BattlegroundScore(playerGuid) { }
@@ -475,7 +450,7 @@ public:
     bool SetupBattleground() override;
     void Init() override;
     /// Called for generate packet contain worldstate data
-    void FillInitialWorldStates(WorldPacket& data) override;
+    void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet) override;
     /// Called when a player deal damage to building (door)
     void EventPlayerDamagedGO(Player* player, GameObject* go, uint32 eventType) override;
     /// Called when a player kill a unit in bg
@@ -494,22 +469,22 @@ public:
         switch (id)
         {
             case BG_SA_GREEN_GATE:
-                uws = BG_SA_GREEN_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_GREEN_GATE;
                 break;
             case BG_SA_YELLOW_GATE:
-                uws = BG_SA_YELLOW_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_YELLOW_GATE;
                 break;
             case BG_SA_BLUE_GATE:
-                uws = BG_SA_BLUE_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_BLUE_GATE;
                 break;
             case BG_SA_RED_GATE:
-                uws = BG_SA_RED_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_RED_GATE;
                 break;
             case BG_SA_PURPLE_GATE:
-                uws = BG_SA_PURPLE_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_PURPLE_GATE;
                 break;
             case BG_SA_ANCIENT_GATE:
-                uws = BG_SA_ANCIENT_GATEWS;
+                uws = WORLD_STATE_BATTLEGROUND_SA_ANCIENT_GATE;
                 break;
         }
         return uws;
@@ -582,6 +557,8 @@ private:
     void DemolisherStartState(bool start);
     /// Checks if a player can interact with the given object
     bool CanInteractWithObject(uint32 objectId);
+    /// Checks if the attackers already captured the graveyard of the given banner
+    bool IsGraveyardFlagCaptured(uint32 objectId) const;
     /// Updates interaction flags of specific objects
     void UpdateObjectInteractionFlags(uint32 objectId);
     void UpdateObjectInteractionFlags();
@@ -595,15 +572,16 @@ private:
     /// Update timer worldstate
     void SendTime();
     /**
-     * \brief Called when a graveyard is capture
-     * -Update spiritguide
-     * -Update gameobject (flag)
-     * -Update Worldstate
-     * -Send warning for announce this
+     * \brief Called when a graveyard is captured
+     * -Sets the new owner of the graveyard, and of West and East too when it is South
+     * -Then calls ApplyGraveyardCapture for each of them
      * \param i : id of graveyard
-     * \param Source : Player who capture gy
+     * \param Source : Player who captured it
      */
     void CaptureGraveyard(BG_SA_Graveyards i, Player* Source);
+    /// Moves the ghosts queued at a graveyard whose owner CaptureGraveyard already changed, then respawns its
+    /// flag, spirit guide and NPCs and announces the capture
+    void ApplyGraveyardCapture(BG_SA_Graveyards i, Player* Source);
     /// Switch on/off timer worldstate
     void ToggleTimer();
 
@@ -648,5 +626,7 @@ private:
 
     // Achievement: Not Even a Scratch
     bool _notEvenAScratch[PVP_TEAMS_COUNT];
+    /// Toggle for alternating player spawns between East and West ships (true = first/East ship, false = second/West ship)
+    bool _nextShipIsEast;
 };
 #endif

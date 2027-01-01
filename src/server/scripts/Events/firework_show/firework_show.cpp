@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,6 +16,7 @@
  */
 
 #include "firework_show.h"
+#include "AreaDefines.h"
 #include "firework_show_BootyBay.h"
 #include "firework_show_Exodar.h"
 #include "firework_show_Ironforge.h"
@@ -28,19 +29,20 @@
 #include "firework_show_Undercity.h"
 #include "GameObjectAI.h"
 #include "GameObjectScript.h"
+#include "Timer.h"
 
 // <mapId, zoneId>, show
 std::map<std::pair<uint32, uint32>, FireworkShow const *> const FireworkShowStore = {
-    { { 0,   1    }, &fireworkShowIronforge    },
-    { { 0,   33   }, &fireworkShowBootyBay     },
-    { { 0,   1497 }, &fireworkShowUndercity    },
-    { { 0,   1519 }, &fireworkShowStormwind    },
-    { { 1,   141  }, &fireworkShowTeldrassil   },
-    { { 1,   1637 }, &fireworkShowOrgrimmar    },
-    { { 1,   1638 }, &fireworkShowThunderBluff },
-    { { 530, 3430 }, &fireworkShowSilvermoon   },
-    { { 530, 3557 }, &fireworkShowExodar       },
-    { { 530, 3703 }, &fireworkShowShattrath    },
+    { { MAP_EASTERN_KINGDOMS, AREA_DUN_MOROGH         }, &fireworkShowIronforge    },
+    { { MAP_EASTERN_KINGDOMS, AREA_STRANGLETHORN_VALE }, &fireworkShowBootyBay     },
+    { { MAP_EASTERN_KINGDOMS, AREA_UNDERCITY          }, &fireworkShowUndercity    },
+    { { MAP_EASTERN_KINGDOMS, AREA_STORMWIND_CITY     }, &fireworkShowStormwind    },
+    { { MAP_KALIMDOR,         AREA_TELDRASSIL         }, &fireworkShowTeldrassil   },
+    { { MAP_KALIMDOR,         AREA_ORGRIMMAR          }, &fireworkShowOrgrimmar    },
+    { { MAP_KALIMDOR,         AREA_THUNDER_BLUFF      }, &fireworkShowThunderBluff },
+    { { MAP_OUTLAND,          AREA_EVERSONG_WOODS     }, &fireworkShowSilvermoon   },
+    { { MAP_OUTLAND,          AREA_THE_EXODAR         }, &fireworkShowExodar       },
+    { { MAP_OUTLAND,          AREA_SHATTRATH_CITY     }, &fireworkShowShattrath    },
 };
 
 struct go_firework_show : public GameObjectAI
@@ -49,6 +51,7 @@ struct go_firework_show : public GameObjectAI
     {
         _curIdx = 0;
         _showRunning = false;
+        _lastShowHour = -1;
         _show = nullptr;
 
         InitShow();
@@ -64,47 +67,47 @@ struct go_firework_show : public GameObjectAI
 
         StopShow();
 
-        _scheduler.Schedule(Milliseconds(4200), [this](TaskContext context)
+        if (!_show || !_show->schedule.entries || !_show->schedule.size || !_show->spawns.entries || !_show->spawns.size)
+            return;
+
+        ScheduleShow();
+    }
+
+    void ScheduleShow()
+    {
+        tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
+        tm local_tm = Acore::Time::TimeBreakdown();
+        uint32 elapsedMs = (local_tm.tm_min * MINUTE + local_tm.tm_sec) * IN_MILLISECONDS;
+        int32 hour = local_tm.tm_yday * 24 + local_tm.tm_hour;
+
+        if (hour != _lastShowHour && elapsedMs < _show->schedule.entries[_show->schedule.size - 1].timestamp)
+        {
+            _lastShowHour = hour;
+            StartShow(elapsedMs);
+            return;
+        }
+
+        // keep polling the clock, the scheduler stands still while no player is near
+        uint32 waitMs = std::min<uint32>(HOUR * IN_MILLISECONDS - elapsedMs, 5000);
+        _scheduler.Schedule(Milliseconds(waitMs), [this](TaskContext /*context*/)
             {
-                // check for show start
-                if (!_showRunning)
-                {
-                    tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
-                    tm local_tm = Acore::Time::TimeBreakdown();
-
-                    // each show runs approx. 12 minutes
-                    // and starts at the full hour
-                    if ((local_tm.tm_min >= 0) && (local_tm.tm_min < 12))
-                    {
-                        StartShow(local_tm.tm_min);
-                    }
-                }
-
-                context.Repeat();
+                ScheduleShow();
             });
     }
 
     // provide start offset to handle a "late start"
     // e.g. if the gameobject is spawned later then the desired start time
-    void StartShow(int minutesOffset)
+    void StartShow(uint32 elapsedMs)
     {
-        if (!_show || !_show->schedule.entries || !_show->schedule.size || !_show->spawns.entries || !_show->spawns.size)
-            return;
-
         _curIdx = 0;
         _showRunning = true;
         me->setActive(true);
 
-        // fast-forward show if we've got a late start
-        if (minutesOffset > 0)
-        {
-            int ts = 0;
-            do {
-                ts = _show->schedule.entries[_curIdx].timestamp;
-            } while ((ts <= (minutesOffset * MINUTE * IN_MILLISECONDS)) && (++_curIdx < _show->schedule.size));
-        }
+        while (_show->schedule.entries[_curIdx].timestamp < elapsedMs && _curIdx + 1 < _show->schedule.size)
+            ++_curIdx;
 
-        _scheduler.Schedule(0s, [this](TaskContext context)
+        uint32 delayMs = _show->schedule.entries[_curIdx].timestamp - elapsedMs;
+        _scheduler.Schedule(Milliseconds(delayMs), [this](TaskContext context)
             {
                 int32 dt = 0;
                 do {
@@ -114,7 +117,10 @@ struct go_firework_show : public GameObjectAI
                 if (0 < dt)
                     context.Repeat(Milliseconds(dt));
                 else
+                {
                     StopShow();
+                    ScheduleShow();
+                }
             });
     }
 
@@ -204,6 +210,7 @@ private:
     TaskScheduler _scheduler;
     uint32_t _curIdx;
     bool _showRunning;
+    int32 _lastShowHour;
     FireworkShow const * _show;
 };
 

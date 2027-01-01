@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -23,7 +23,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
-#include "VMapFactory.h"
+#include <algorithm>
 
 MapInstanced::MapInstanced(uint32 id) : Map(id, 0, DUNGEON_DIFFICULTY_NORMAL)
 {
@@ -69,6 +69,13 @@ void MapInstanced::Update(const uint32 t, const uint32 s_diff, bool /*thread*/)
             ++i;
         }
     }
+}
+
+bool MapInstanced::HasPartialUpdateWork() const
+{
+    // Update() is what queues the instances, so their work counts as well
+    return Map::HasPartialUpdateWork() || std::ranges::any_of(m_InstancedMaps,
+        [](auto const& instance) { return instance.second->HasPartialUpdateWork(); });
 }
 
 void MapInstanced::DelayedUpdate(const uint32 diff)
@@ -148,7 +155,7 @@ Map* MapInstanced::CreateInstanceForPlayer(const uint32 mapId, Player* player)
 
             map = FindInstanceMap(destInstId);
             if (!map)
-                map = CreateInstance(destInstId, pSave, realdiff);
+                map = CreateInstance(destInstId, pSave, realdiff, player);
             else if (IsSharedDifficultyMap(mapId) && !map->HavePlayers() && map->GetDifficulty() != realdiff)
             {
                 if (player->isBeingLoaded()) // pussywizard: crashfix (assert(passengers.empty) fail in ~transport), could be added to a transport during loading from db
@@ -161,7 +168,7 @@ Map* MapInstanced::CreateInstanceForPlayer(const uint32 mapId, Player* player)
                     if (i->first == destInstId)
                     {
                         DestroyInstance(i);
-                        map = CreateInstance(destInstId, pSave, realdiff);
+                        map = CreateInstance(destInstId, pSave, realdiff, player);
                         break;
                     }
             }
@@ -171,14 +178,14 @@ Map* MapInstanced::CreateInstanceForPlayer(const uint32 mapId, Player* player)
             uint32 newInstanceId = sMapMgr->GenerateInstanceId();
             ASSERT(!FindInstanceMap(newInstanceId)); // pussywizard: instance with new id can't exist
             Difficulty diff = player->GetGroup() ? player->GetGroup()->GetDifficulty(IsRaid()) : player->GetDifficulty(IsRaid());
-            map = CreateInstance(newInstanceId, nullptr, diff);
+            map = CreateInstance(newInstanceId, nullptr, diff, player);
         }
     }
 
     return map;
 }
 
-InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save, Difficulty difficulty)
+InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save, Difficulty difficulty, Player* player)
 {
     // load/create a map
     std::lock_guard<std::mutex> guard(Lock);
@@ -204,6 +211,7 @@ InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save,
 
     InstanceMap* map = new InstanceMap(GetId(), InstanceId, difficulty, this);
     ASSERT(map->IsDungeon());
+    m_InstancedMaps[InstanceId] = map;
 
     map->LoadRespawnTimes();
     map->LoadCorpseData();
@@ -213,10 +221,21 @@ InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save,
     else
         map->CreateInstanceScript(false, "", 0);
 
+    if (map->GetInstanceScript() && map->GetInstanceScript()->IsTwoFactionInstance()
+        && map->GetInstanceScript()->GetTeamIdInInstance() == TEAM_NEUTRAL)
+    {
+        ASSERT(player); // Player should exist, as checked by in MapInstanced::CreateInstanceForPlayer
+        map->GetInstanceScript()->SetTeamIdInInstance(player->GetTeamId());
+        if (Group* group = player->GetGroup())
+            if (Player* leader = ObjectAccessor::FindConnectedPlayer(group->GetLeaderGUID()))
+                map->GetInstanceScript()->SetTeamIdInInstance(leader->GetTeamId());
+    }
+
+    map->OnCreateMap();
+
     if (!save) // this is for sure a dungeon (assert above), no need to check here
         sInstanceSaveMgr->AddInstanceSave(GetId(), InstanceId, difficulty);
 
-    m_InstancedMaps[InstanceId] = map;
     return map;
 }
 
@@ -238,10 +257,13 @@ BattlegroundMap* MapInstanced::CreateBattleground(uint32 InstanceId, Battlegroun
 
     BattlegroundMap* map = new BattlegroundMap(GetId(), InstanceId, this, spawnMode);
     ASSERT(map->IsBattlegroundOrArena());
+    m_InstancedMaps[InstanceId] = map;
+
     map->SetBG(bg);
     bg->SetBgMap(map);
 
-    m_InstancedMaps[InstanceId] = map;
+    map->OnCreateMap();
+
     return map;
 }
 

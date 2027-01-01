@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -21,16 +21,22 @@
 #include "Define.h"
 #include "Duration.h"
 #include "MPSCQueue.h"
+#include <atomic>
+#include <boost/asio/steady_timer.hpp>
 #include <functional>
-#include <memory>
+#include <iosfwd>
+#include <memory> // NOTE: this import is NEEDED (even though some IDEs report it as unused)
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Acore::Asio
 {
     class IoContext;
-    class DeadlineTimer;
+    class Strand;
 }
 
 enum MetricDataType
@@ -54,26 +60,48 @@ struct MetricData
     // LogEvent-specific fields
     std::string Title;
     std::string Text;
+
+    // Intrusive queue link
+    std::atomic<MetricData*> QueueLink{ nullptr };
 };
 
 class AC_COMMON_API Metric
 {
 private:
+    struct StringViewHash
+    {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view sv) const noexcept
+        {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+
     std::iostream& GetDataStream() { return *_dataStream; }
     std::unique_ptr<std::iostream> _dataStream;
-    MPSCQueue<MetricData> _queuedData;
-    std::unique_ptr<Acore::Asio::DeadlineTimer> _batchTimer;
-    std::unique_ptr<Acore::Asio::DeadlineTimer> _overallStatusTimer;
-    int32 _updateInterval = 0;
-    int32 _overallStatusTimerInterval = 0;
-    bool _enabled = false;
-    bool _overallStatusTimerTriggered = false;
+    MPSCQueue<MetricData, &MetricData::QueueLink> _queuedData;
+    Acore::Asio::IoContext* _ioContext = nullptr;
+    std::unique_ptr<Acore::Asio::Strand> _strand;
+    std::unique_ptr<boost::asio::steady_timer> _batchTimer;
+    std::unique_ptr<boost::asio::steady_timer> _overallStatusTimer;
+    std::atomic<int32> _updateInterval{ 0 };
+    std::atomic<int32> _overallStatusTimerInterval{ 0 };
+    static std::atomic<bool> _enabled;
+    std::atomic<bool> _overallStatusTimerTriggered{ false };
+    std::atomic<uint64> _configGeneration{ 0 };
+    std::mutex _stateMutex;
+    bool _initialized = false;
     std::string _hostname;
     std::string _port;
     std::string _databaseName;
+    bool _useV2 = false;
+    std::string _org;
+    std::string _bucket;
+    std::string _token;
     std::function<void()> _overallStatusLogger;
     std::string _realmName;
-    std::unordered_map<std::string, int64> _thresholds;
+    std::unordered_map<std::string, int64, StringViewHash, std::equal_to<>> _thresholds;
 
     bool Connect();
     void SendBatch();
@@ -104,7 +132,7 @@ public:
     void Initialize(std::string const& realmName, Acore::Asio::IoContext& ioContext, std::function<void()> overallStatusLogger);
     void LoadFromConfigs();
     void Update();
-    bool ShouldLog(std::string const& category, int64 value) const;
+    [[nodiscard]] bool ShouldLog(std::string_view category, int64 value) const;
 
     template<class T>
     void LogValue(std::string const& category, T value, std::vector<MetricTag> tags)
@@ -124,7 +152,7 @@ public:
     void LogEvent(std::string const& category, std::string const& title, std::string const& description);
 
     void Unload();
-    bool IsEnabled() const { return _enabled; }
+    [[nodiscard]] static bool IsEnabled() { return _enabled.load(std::memory_order_relaxed); }
 };
 
 #define sMetric Metric::instance()
@@ -135,18 +163,20 @@ class MetricStopWatch
 public:
     MetricStopWatch(LoggerType&& loggerFunc) :
         _logger(std::forward<LoggerType>(loggerFunc)),
-        _startTime(sMetric->IsEnabled() ? std::chrono::steady_clock::now() : TimePoint())
+        _enabled(Metric::IsEnabled()),
+        _startTime(_enabled ? std::chrono::steady_clock::now() : TimePoint())
     {
     }
 
     ~MetricStopWatch()
     {
-        if (sMetric->IsEnabled())
+        if (_enabled && Metric::IsEnabled())
             _logger(_startTime);
     }
 
 private:
     LoggerType _logger;
+    bool _enabled;
     TimePoint _startTime;
 };
 
@@ -173,12 +203,12 @@ MetricStopWatch<LoggerType> MakeMetricStopWatch(LoggerType&& loggerFunc)
 #if AC_PLATFORM != AC_PLATFORM_WINDOWS
 #define METRIC_EVENT(category, title, description)                  \
         do {                                                           \
-            if (sMetric->IsEnabled())                                  \
+            if (Metric::IsEnabled())                                   \
                 sMetric->LogEvent(category, title, description);       \
         } while (0)
 #define METRIC_VALUE(category, value, ...)                          \
         do {                                                           \
-            if (sMetric->IsEnabled())                                  \
+            if (Metric::IsEnabled())                                   \
                 sMetric->LogValue(category, value, { __VA_ARGS__ });   \
         } while (0)
 #else
@@ -186,7 +216,7 @@ MetricStopWatch<LoggerType> MakeMetricStopWatch(LoggerType&& loggerFunc)
         __pragma(warning(push))                                        \
         __pragma(warning(disable:4127))                                \
         do {                                                           \
-            if (sMetric->IsEnabled())                                  \
+            if (Metric::IsEnabled())                                   \
                 sMetric->LogEvent(category, title, description);       \
         } while (0)                                                    \
         __pragma(warning(pop))
@@ -194,7 +224,7 @@ MetricStopWatch<LoggerType> MakeMetricStopWatch(LoggerType&& loggerFunc)
         __pragma(warning(push))                                        \
         __pragma(warning(disable:4127))                                \
         do {                                                           \
-            if (sMetric->IsEnabled())                                  \
+            if (Metric::IsEnabled())                                   \
                 sMetric->LogValue(category, value, { __VA_ARGS__ });   \
         } while (0)                                                    \
         __pragma(warning(pop))

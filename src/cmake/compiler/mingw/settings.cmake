@@ -13,11 +13,6 @@
 # set up output paths for executable binaries (.exe-files, and .dll-files on DLL-capable platforms)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# Set build-directive (used in core to tell which buildtype we used)
-target_compile_definitions(acore-compile-option-interface
-  INTERFACE
-    -D_BUILD_DIRECTIVE="${CMAKE_BUILD_TYPE}")
-
 if(PLATFORM EQUAL 32)
   # Required on 32-bit systems to enable SSE2 (standard on x64)
   target_compile_options(acore-compile-option-interface
@@ -50,4 +45,20 @@ if(WITH_COREDEBUG)
     INTERFACE
       -g3)
   message(STATUS "GCC: Debug-flags set (-g3)")
+endif()
+
+if(WITH_COVERAGE)
+  target_compile_options(acore-core-interface
+    INTERFACE
+      -fprofile-arcs
+      -ftest-coverage
+      -fno-inline
+      -fno-inline-small-functions
+      $<$<COMPILE_LANGUAGE:CXX>:-fno-default-inline>)
+
+  target_link_libraries(acore-core-interface
+    INTERFACE
+      --coverage)
+
+  message(STATUS "GCC: Enabled code coverage instrumentation")
 endif()

@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,16 +18,40 @@
 #include "ConditionMgr.h"
 #include "AchievementMgr.h"
 #include "GameEventMgr.h"
+#include "GameObject.h"
+#include "GameObjectAI.h"
 #include "InstanceScript.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
 #include "Player.h"
+#include "RaceMgr.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "Spell.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
+#include "WorldState.h"
+#include <cstddef>
+
+// Highest base skill value of the 3.3.5a client (Grand Master, level 80)
+static constexpr uint32 MAX_CONDITION_SKILL_VALUE = 450;
+
+namespace
+{
+    ConditionList const EmptyConditions;
+
+    bool IsSortedByElseGroup(ConditionList const& conditions)
+    {
+        for (std::size_t idx = 1; idx < conditions.size(); ++idx)
+        {
+            if (conditions[idx]->ElseGroup < conditions[idx - 1]->ElseGroup)
+                return false;
+        }
+
+        return true;
+    }
+}
 
 // Checks if object meets the condition
 // Can have CONDITION_SOURCE_TYPE_NONE && !mReferenceId if called from a special event (ie: eventAI)
@@ -67,7 +91,7 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
             {
                 // don't allow 0 items (it's checked during table load)
                 ASSERT(ConditionValue2);
-                bool checkBank = !!ConditionValue3;
+                bool checkBank = ConditionValue3;
                 condMeets = player->HasItemCount(ConditionValue1, ConditionValue2, checkBank);
             }
         }
@@ -213,7 +237,7 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
             if (Player* player = unit->GetCharmerOrOwnerPlayerOrPlayerItself())
             {
                 // Xinef: cannot be null, checked at loading
-                const Quest* quest = sObjectMgr->GetQuestTemplate(ConditionValue1);
+                Quest const* quest = sObjectMgr->GetQuestTemplate(ConditionValue1);
                 condMeets = !player->IsQuestRewarded(ConditionValue1) && player->SatisfyQuestExclusiveGroup(quest, false);
             }
         }
@@ -408,7 +432,7 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
     }
     case CONDITION_WORLD_STATE:
     {
-        condMeets = ConditionValue2 == sWorld->getWorldState(ConditionValue1);
+        condMeets = ConditionValue2 == sWorldState->getWorldState(ConditionValue1);
         break;
     }
     case CONDITION_PHASEMASK:
@@ -539,6 +563,23 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
         condMeets = object->GetMap()->GetDifficulty() == ConditionValue1;
         break;
     }
+    case CONDITION_PLAYER_QUEUED_RANDOM_DUNGEON:
+    {
+        if (Unit* unit = object->ToUnit())
+        {
+            if (Player* player = unit->ToPlayer())
+            {
+                if (sLFGMgr->IsPlayerQueuedForRandomDungeon(player->GetGUID()))
+                {
+                    if (!ConditionValue1)
+                        condMeets = true;
+                    else if (Map* map = player->GetMap())
+                        condMeets = map->GetDifficulty() == Difficulty(ConditionValue2);
+                }
+            }
+        }
+        break;
+    }
     case CONDITION_PET_TYPE:
     {
         if (Unit* unit = object->ToUnit())
@@ -568,6 +609,25 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
     {
         if (Unit* unit = object->ToUnit())
             condMeets = unit->IsCharmed();
+        break;
+    }
+    case CONDITION_UNIT_IN_COMBAT:
+    {
+        if (Unit* unit = object->ToUnit())
+            condMeets = unit->IsInCombat();
+        break;
+    }
+    case CONDITION_WORLD_SCRIPT:
+    {
+        condMeets = sWorldState->IsConditionFulfilled(ConditionValue1, ConditionValue2);
+        break;
+    }
+    case CONDITION_AI_DATA:
+    {
+        if (Creature* creature = object->ToCreature())
+            condMeets = creature->AI() && creature->AI()->GetData(ConditionValue1) == ConditionValue2;
+        else if (GameObject* go = object->ToGameObject())
+            condMeets = go->AI() && go->AI()->GetData(ConditionValue1) == ConditionValue2;
         break;
     }
     default:
@@ -770,6 +830,18 @@ uint32 Condition::GetSearcherTypeMaskForCondition()
     case CONDITION_CHARMED:
         mask |= GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_PLAYER;
         break;
+    case CONDITION_UNIT_IN_COMBAT:
+        mask |= GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_PLAYER;
+        break;
+    case CONDITION_PLAYER_QUEUED_RANDOM_DUNGEON:
+        mask |= GRID_MAP_TYPE_MASK_PLAYER;
+        break;
+    case CONDITION_WORLD_SCRIPT:
+        mask |= GRID_MAP_TYPE_MASK_ALL;
+        break;
+    case CONDITION_AI_DATA:
+        mask |= GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_GAMEOBJECT;
+        break;
     default:
         ASSERT(false && "Condition::GetSearcherTypeMaskForCondition - missing condition handling!");
         break;
@@ -791,9 +863,10 @@ uint32 Condition::GetMaxAvailableConditionTargets()
         case CONDITION_SOURCE_TYPE_SPELL_CLICK_EVENT:
         case CONDITION_SOURCE_TYPE_GOSSIP_MENU:
         case CONDITION_SOURCE_TYPE_GOSSIP_MENU_OPTION:
+        case CONDITION_SOURCE_TYPE_GOSSIP_HELLO:
         case CONDITION_SOURCE_TYPE_NPC_VENDOR:
         case CONDITION_SOURCE_TYPE_SPELL_PROC:
-        case CONDITION_SOURCE_TYPE_CREATURE_VISIBILITY:
+        case CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY:
             return 2;
         default:
             break;
@@ -815,19 +888,68 @@ ConditionMgr* ConditionMgr::instance()
     return &instance;
 }
 
-ConditionList ConditionMgr::GetConditionReferences(uint32 refId)
+ConditionList const& ConditionMgr::GetConditionReferences(uint32 refId) const
 {
-    ConditionList                               conditions;
-    ConditionReferenceContainer::const_iterator ref = ConditionReferenceStore.find(refId);
-    if (ref != ConditionReferenceStore.end())
-        conditions = (*ref).second;
-    return conditions;
+    if (!ConditionReferenceStore.empty())
+    {
+        ConditionReferenceContainer::const_iterator ref = ConditionReferenceStore.find(refId);
+        if (ref != ConditionReferenceStore.end())
+            return ref->second;
+    }
+
+    return EmptyConditions;
 }
 
-uint32 ConditionMgr::GetSearcherTypeMaskForConditionList(ConditionList const& conditions)
+uint32 ConditionMgr::GetSearcherTypeMaskForConditionList(ConditionList const& conditions) const
 {
     if (conditions.empty())
         return GRID_MAP_TYPE_MASK_ALL;
+
+    if (IsSortedByElseGroup(conditions))
+    {
+        uint32 mask = 0;
+        bool hasGroup = false;
+        uint32 currentElseGroup = 0;
+        uint32 currentGroupMask = 0;
+
+        for (Condition* condition : conditions)
+        {
+            // no point of having not loaded conditions in list
+            ASSERT(condition->isLoaded() && "ConditionMgr::GetSearcherTypeMaskForConditionList - not yet loaded condition found in list");
+
+            if (!hasGroup || condition->ElseGroup != currentElseGroup)
+            {
+                if (hasGroup)
+                    mask |= currentGroupMask;
+
+                hasGroup = true;
+                currentElseGroup = condition->ElseGroup;
+                currentGroupMask = GRID_MAP_TYPE_MASK_ALL;
+            }
+            else if (!currentGroupMask)
+                continue;
+
+            if (condition->ReferenceId) // handle reference
+            {
+                ConditionReferenceContainer::const_iterator ref = ConditionReferenceStore.find(condition->ReferenceId);
+                ASSERT(ref != ConditionReferenceStore.end() && "ConditionMgr::GetSearcherTypeMaskForConditionList - incorrect reference");
+                currentGroupMask &= GetSearcherTypeMaskForConditionList(ref->second);
+            }
+            else // handle normal condition
+            {
+                // object will match conditions in one ElseGroup only when it matches all of them
+                // so, let's find a smallest possible mask which satisfies all conditions
+                currentGroupMask &= condition->GetSearcherTypeMaskForCondition();
+            }
+        }
+
+        if (hasGroup)
+            mask |= currentGroupMask;
+
+        return mask;
+    }
+
+    // Fallback for manually constructed unsorted condition lists
     //     groupId, typeMask
     std::map<uint32, uint32> ElseGroupStore;
     for (ConditionList::const_iterator i = conditions.begin(); i != conditions.end(); ++i)
@@ -858,13 +980,65 @@ uint32 ConditionMgr::GetSearcherTypeMaskForConditionList(ConditionList const& co
     // object will match condition when one of the checks in ElseGroupStore is matching
     // so, let's include all possible masks
     uint32 mask = 0;
-    for (std::map<uint32, uint32>::const_iterator i = ElseGroupStore.begin(); i != ElseGroupStore.end(); ++i) mask |= i->second;
+    for (std::map<uint32, uint32>::const_iterator i = ElseGroupStore.begin(); i != ElseGroupStore.end(); ++i)
+        mask |= i->second;
 
     return mask;
 }
 
-bool ConditionMgr::IsObjectMeetToConditionList(ConditionSourceInfo& sourceInfo, ConditionList const& conditions)
+bool ConditionMgr::IsObjectMeetToConditionList(ConditionSourceInfo& sourceInfo, ConditionList const& conditions) const
 {
+    if (conditions.empty())
+        return false;
+
+    if (IsSortedByElseGroup(conditions))
+    {
+        bool hasLoadedGroup = false;
+        uint32 currentElseGroup = 0;
+        bool currentGroupPassed = false;
+
+        for (Condition* condition : conditions)
+        {
+            LOG_DEBUG("condition", "ConditionMgr::IsPlayerMeetToConditionList condType: {} val1: {}", condition->ConditionType, condition->ConditionValue1);
+            if (!condition->isLoaded())
+                continue;
+
+            if (!hasLoadedGroup || condition->ElseGroup != currentElseGroup)
+            {
+                if (hasLoadedGroup && currentGroupPassed)
+                    return true;
+
+                hasLoadedGroup = true;
+                currentElseGroup = condition->ElseGroup;
+                currentGroupPassed = true;
+            }
+            else if (!currentGroupPassed)
+                continue;
+
+            if (condition->ReferenceId) // handle reference
+            {
+                ConditionReferenceContainer::const_iterator ref = ConditionReferenceStore.find(condition->ReferenceId);
+                if (ref != ConditionReferenceStore.end())
+                {
+                    if (!IsObjectMeetToConditionList(sourceInfo, ref->second))
+                        currentGroupPassed = false;
+                }
+                else
+                {
+                    LOG_DEBUG("condition", "IsPlayerMeetToConditionList: Reference template -{} not found", condition->ReferenceId);
+                }
+            }
+            else // handle normal condition
+            {
+                if (!condition->Meets(sourceInfo))
+                    currentGroupPassed = false;
+            }
+        }
+
+        return hasLoadedGroup && currentGroupPassed;
+    }
+
+    // Fallback for manually constructed unsorted condition lists
     //     groupId, groupCheckPassed
     std::map<uint32, bool> ElseGroupStore;
     for (ConditionList::const_iterator i = conditions.begin(); i != conditions.end(); ++i)
@@ -907,19 +1081,19 @@ bool ConditionMgr::IsObjectMeetToConditionList(ConditionSourceInfo& sourceInfo, 
     return false;
 }
 
-bool ConditionMgr::IsObjectMeetToConditions(WorldObject* object, ConditionList const& conditions)
+bool ConditionMgr::IsObjectMeetToConditions(WorldObject* object, ConditionList const& conditions) const
 {
     ConditionSourceInfo srcInfo = ConditionSourceInfo(object);
     return IsObjectMeetToConditions(srcInfo, conditions);
 }
 
-bool ConditionMgr::IsObjectMeetToConditions(WorldObject* object1, WorldObject* object2, ConditionList const& conditions)
+bool ConditionMgr::IsObjectMeetToConditions(WorldObject* object1, WorldObject* object2, ConditionList const& conditions) const
 {
     ConditionSourceInfo srcInfo = ConditionSourceInfo(object1, object2);
     return IsObjectMeetToConditions(srcInfo, conditions);
 }
 
-bool ConditionMgr::IsObjectMeetToConditions(ConditionSourceInfo& sourceInfo, ConditionList const& conditions)
+bool ConditionMgr::IsObjectMeetToConditions(ConditionSourceInfo& sourceInfo, ConditionList const& conditions) const
 {
     if (conditions.empty())
         return true;
@@ -931,103 +1105,152 @@ bool ConditionMgr::IsObjectMeetToConditions(ConditionSourceInfo& sourceInfo, Con
 bool ConditionMgr::CanHaveSourceGroupSet(ConditionSourceType sourceType) const
 {
     return (sourceType == CONDITION_SOURCE_TYPE_CREATURE_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_DISENCHANT_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_FISHING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_GAMEOBJECT_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_ITEM_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_MAIL_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_MILLING_LOOT_TEMPLATE ||
-            sourceType == CONDITION_SOURCE_TYPE_PICKPOCKETING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_PROSPECTING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_REFERENCE_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_SKINNING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_SPELL_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_GOSSIP_MENU || sourceType == CONDITION_SOURCE_TYPE_GOSSIP_MENU_OPTION || sourceType == CONDITION_SOURCE_TYPE_VEHICLE_SPELL ||
-            sourceType == CONDITION_SOURCE_TYPE_SPELL_IMPLICIT_TARGET || sourceType == CONDITION_SOURCE_TYPE_SPELL_CLICK_EVENT || sourceType == CONDITION_SOURCE_TYPE_SMART_EVENT || sourceType == CONDITION_SOURCE_TYPE_NPC_VENDOR || sourceType == CONDITION_SOURCE_TYPE_PLAYER_LOOT_TEMPLATE);
+            sourceType == CONDITION_SOURCE_TYPE_PICKPOCKETING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_PROSPECTING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_REFERENCE_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_SKINNING_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_SPELL_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_GOSSIP_MENU || sourceType == CONDITION_SOURCE_TYPE_GOSSIP_MENU_OPTION || sourceType == CONDITION_SOURCE_TYPE_VEHICLE_SPELL || sourceType == CONDITION_SOURCE_TYPE_GOSSIP_HELLO ||
+            sourceType == CONDITION_SOURCE_TYPE_SPELL_IMPLICIT_TARGET || sourceType == CONDITION_SOURCE_TYPE_SPELL_CLICK_EVENT || sourceType == CONDITION_SOURCE_TYPE_SMART_EVENT || sourceType == CONDITION_SOURCE_TYPE_NPC_VENDOR || sourceType == CONDITION_SOURCE_TYPE_PLAYER_LOOT_TEMPLATE || sourceType == CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY);
 }
 
 bool ConditionMgr::CanHaveSourceIdSet(ConditionSourceType sourceType) const
 {
-    return (sourceType == CONDITION_SOURCE_TYPE_SMART_EVENT);
+    return (sourceType == CONDITION_SOURCE_TYPE_SMART_EVENT || sourceType == CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY);
 }
 
-ConditionList ConditionMgr::GetConditionsForNotGroupedEntry(ConditionSourceType sourceType, uint32 entry)
+ConditionList const& ConditionMgr::GetConditionsForNotGroupedEntry(ConditionSourceType sourceType, uint32 entry) const
 {
-    ConditionList spellCond;
     if (sourceType > CONDITION_SOURCE_TYPE_NONE && sourceType < CONDITION_SOURCE_TYPE_MAX)
     {
-        ConditionContainer::const_iterator itr = ConditionStore.find(sourceType);
-        if (itr != ConditionStore.end())
+        ConditionTypeContainer const& typeContainer = ConditionStore[sourceType];
+        if (!typeContainer.empty())
         {
-            ConditionTypeContainer::const_iterator i = (*itr).second.find(entry);
-            if (i != (*itr).second.end())
+            ConditionTypeContainer::const_iterator i = typeContainer.find(entry);
+            if (i != typeContainer.end())
             {
-                spellCond = (*i).second;
                 LOG_DEBUG("condition", "GetConditionsForNotGroupedEntry: found conditions for type {} and entry {}", uint32(sourceType), entry);
+                return i->second;
             }
         }
     }
-    return spellCond;
+
+    return EmptyConditions;
 }
 
-ConditionList ConditionMgr::GetConditionsForSpellClickEvent(uint32 creatureId, uint32 spellId)
+ConditionList const& ConditionMgr::GetConditionsForSpellClickEvent(uint32 creatureId, uint32 spellId) const
 {
-    ConditionList                                   cond;
-    CreatureSpellConditionContainer::const_iterator itr = SpellClickEventConditionStore.find(creatureId);
-    if (itr != SpellClickEventConditionStore.end())
+    if (!SpellClickEventConditionStore.empty())
     {
-        ConditionTypeContainer::const_iterator i = (*itr).second.find(spellId);
-        if (i != (*itr).second.end())
+        CreatureSpellConditionContainer::const_iterator itr = SpellClickEventConditionStore.find(creatureId);
+        if (itr != SpellClickEventConditionStore.end())
         {
-            cond = (*i).second;
-            LOG_DEBUG("condition", "GetConditionsForSpellClickEvent: found conditions for Vehicle entry {} spell {}", creatureId, spellId);
-        }
-    }
-    return cond;
-}
-
-ConditionList ConditionMgr::GetConditionsForVehicleSpell(uint32 creatureId, uint32 spellId)
-{
-    ConditionList                                   cond;
-    CreatureSpellConditionContainer::const_iterator itr = VehicleSpellConditionStore.find(creatureId);
-    if (itr != VehicleSpellConditionStore.end())
-    {
-        ConditionTypeContainer::const_iterator i = (*itr).second.find(spellId);
-        if (i != (*itr).second.end())
-        {
-            cond = (*i).second;
-            LOG_DEBUG("condition", "GetConditionsForVehicleSpell: found conditions for Vehicle entry {} spell {}", creatureId, spellId);
-        }
-    }
-    return cond;
-}
-
-ConditionList ConditionMgr::GetConditionsForSmartEvent(int32 entryOrGuid, uint32 eventId, uint32 sourceType)
-{
-    ConditionList                                cond;
-    SmartEventConditionContainer::const_iterator itr = SmartEventConditionStore.find(std::make_pair(entryOrGuid, sourceType));
-    if (itr != SmartEventConditionStore.end())
-    {
-        ConditionTypeContainer::const_iterator i = (*itr).second.find(eventId + 1);
-        if (i != (*itr).second.end())
-        {
-            cond = (*i).second;
-            LOG_DEBUG("condition", "GetConditionsForSmartEvent: found conditions for Smart Event entry or guid {} event_id {}", entryOrGuid, eventId);
-        }
-    }
-    return cond;
-}
-
-ConditionList ConditionMgr::GetConditionsForNpcVendorEvent(uint32 creatureId, uint32 itemId)
-{
-    ConditionList                               cond;
-    NpcVendorConditionContainer::const_iterator itr = NpcVendorConditionContainerStore.find(creatureId);
-    if (itr != NpcVendorConditionContainerStore.end())
-    {
-        ConditionTypeContainer::const_iterator i = (*itr).second.find(itemId);
-        if (i != (*itr).second.end())
-        {
-            cond = (*i).second;
-            if (itemId)
+            ConditionTypeContainer::const_iterator i = itr->second.find(spellId);
+            if (i != itr->second.end())
             {
-                LOG_DEBUG("condition", "GetConditionsForNpcVendorEvent: found conditions for creature entry {} item {}", creatureId, itemId);
-            }
-            else
-            {
-                LOG_DEBUG("condition", "GetConditionsForNpcVendorEvent: found conditions for creature entry {}", creatureId);
+                LOG_DEBUG("condition", "GetConditionsForSpellClickEvent: found conditions for Vehicle entry {} spell {}", creatureId, spellId);
+                return i->second;
             }
         }
     }
-    return cond;
+
+    return EmptyConditions;
+}
+
+ConditionList const& ConditionMgr::GetConditionsForVehicleSpell(uint32 creatureId, uint32 spellId) const
+{
+    if (!VehicleSpellConditionStore.empty())
+    {
+        CreatureSpellConditionContainer::const_iterator itr = VehicleSpellConditionStore.find(creatureId);
+        if (itr != VehicleSpellConditionStore.end())
+        {
+            ConditionTypeContainer::const_iterator i = itr->second.find(spellId);
+            if (i != itr->second.end())
+            {
+                LOG_DEBUG("condition", "GetConditionsForVehicleSpell: found conditions for Vehicle entry {} spell {}", creatureId, spellId);
+                return i->second;
+            }
+        }
+    }
+
+    return EmptyConditions;
+}
+
+ConditionList const& ConditionMgr::GetConditionsForSmartEvent(int32 entryOrGuid, uint32 eventId, uint32 sourceType) const
+{
+    if (!SmartEventConditionStore.empty())
+    {
+        SmartEventConditionContainer::const_iterator itr = SmartEventConditionStore.find(std::make_pair(entryOrGuid, sourceType));
+        if (itr != SmartEventConditionStore.end())
+        {
+            ConditionTypeContainer::const_iterator i = itr->second.find(eventId + 1);
+            if (i != itr->second.end())
+            {
+                LOG_DEBUG("condition", "GetConditionsForSmartEvent: found conditions for Smart Event entry or guid {} event_id {}", entryOrGuid, eventId);
+                return i->second;
+            }
+        }
+    }
+
+    return EmptyConditions;
+}
+
+ConditionList const& ConditionMgr::GetConditionsForNpcVendorEvent(uint32 creatureId, uint32 itemId) const
+{
+    if (!NpcVendorConditionContainerStore.empty())
+    {
+        NpcVendorConditionContainer::const_iterator itr = NpcVendorConditionContainerStore.find(creatureId);
+        if (itr != NpcVendorConditionContainerStore.end())
+        {
+            ConditionTypeContainer::const_iterator i = itr->second.find(itemId);
+            if (i != itr->second.end())
+            {
+                if (itemId)
+                {
+                    LOG_DEBUG("condition", "GetConditionsForNpcVendorEvent: found conditions for creature entry {} item {}", creatureId, itemId);
+                }
+                else
+                {
+                    LOG_DEBUG("condition", "GetConditionsForNpcVendorEvent: found conditions for creature entry {}", creatureId);
+                }
+
+                return i->second;
+            }
+        }
+    }
+
+    return EmptyConditions;
+}
+
+ConditionList const& ConditionMgr::GetConditionsForObjectVisibility(WorldObject const* object) const
+{
+    if (ObjectVisibilityConditionStore.empty())
+        return EmptyConditions;
+
+    if (!object->IsCreature() && !object->IsGameObject())
+        return EmptyConditions;
+
+    uint32 entry = object->GetEntry();
+    uint32 sourceGroup = object->IsGameObject() ? 1 : 0;
+
+    auto itrBucket = ObjectVisibilityConditionStore.find(std::make_pair(entry, sourceGroup));
+    if (itrBucket == ObjectVisibilityConditionStore.end())
+        return EmptyConditions;
+
+    uint32 guid = object->IsGameObject() ? object->ToGameObject()->GetSpawnId() : object->ToCreature()->GetSpawnId();
+
+    auto const& sourceIdConditions = itrBucket->second;
+
+    auto itrGuid = sourceIdConditions.find(guid);
+    if (itrGuid != sourceIdConditions.end())
+    {
+        LOG_DEBUG("condition", "GetConditionsForObjectVisibility: found guid-level conditions for sourceGroup {} entry {} guid {}", sourceGroup, entry, guid);
+        return itrGuid->second;
+    }
+
+    auto itrEntry = sourceIdConditions.find(0);
+    if (itrEntry != sourceIdConditions.end())
+    {
+        LOG_DEBUG("condition", "GetConditionsForObjectVisibility: found entry-level conditions for sourceGroup {} entry {}", sourceGroup, entry);
+        return itrEntry->second;
+    }
+
+    return EmptyConditions;
 }
 
 void ConditionMgr::LoadConditions(bool isReload)
@@ -1063,7 +1286,7 @@ void ConditionMgr::LoadConditions(bool isReload)
     }
 
     QueryResult result = WorldDatabase.Query("SELECT SourceTypeOrReferenceId, SourceGroup, SourceEntry, SourceId, ElseGroup, ConditionTypeOrReference, ConditionTarget, "
-                                             " ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition, ErrorType, ErrorTextId, ScriptName FROM conditions");
+                                             " ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition, ErrorType, ErrorTextId, ScriptName FROM conditions ORDER BY ElseGroup");
 
     if (!result)
     {
@@ -1109,7 +1332,7 @@ void ConditionMgr::LoadConditions(bool isReload)
             }
             cond->ReferenceId = uint32(std::abs(iConditionTypeOrReference));
 
-            const char* rowType = "reference template";
+            char const* rowType = "reference template";
             if (iSourceTypeOrReferenceId >= 0)
                 rowType = "reference";
             // check for useless data
@@ -1142,6 +1365,7 @@ void ConditionMgr::LoadConditions(bool isReload)
                 ConditionList mCondList;
                 ConditionReferenceStore[uRefId] = mCondList;
             }
+            AddItemConditionId(*cond);
             ConditionReferenceStore[uRefId].push_back(cond); // add to reference storage
             count++;
             continue;
@@ -1180,7 +1404,10 @@ void ConditionMgr::LoadConditions(bool isReload)
             cond->ErrorTextId = 0;
         }
 
-        if (cond->SourceGroup || cond->SourceType == CONDITION_SOURCE_TYPE_PLAYER_LOOT_TEMPLATE)
+        AddItemConditionId(*cond);
+
+        if (cond->SourceGroup || cond->SourceType == CONDITION_SOURCE_TYPE_PLAYER_LOOT_TEMPLATE
+            || cond->SourceType == CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY)
         {
             bool valid = false;
             // handle grouped conditions
@@ -1261,6 +1488,13 @@ void ConditionMgr::LoadConditions(bool isReload)
                 ++count;
                 continue;
             }
+            case CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY:
+            {
+                ObjectVisibilityConditionStore[std::make_pair(uint32(cond->SourceEntry), cond->SourceGroup)][cond->SourceId].push_back(cond);
+                valid = true;
+                ++count;
+                continue; // do not add to AllocatedMemoryStore to avoid double-deleting
+            }
             case CONDITION_SOURCE_TYPE_PLAYER_LOOT_TEMPLATE:
             {
                 valid = addToLootTemplate(cond, LootTemplates_Player.GetLootForConditionFill(cond->SourceGroup));
@@ -1284,18 +1518,11 @@ void ConditionMgr::LoadConditions(bool isReload)
         }
 
         // handle not grouped conditions
-        // make sure we have a storage list for our SourceType
-        if (ConditionStore.find(cond->SourceType) == ConditionStore.end())
+        if (cond->SourceType <= CONDITION_SOURCE_TYPE_NONE || cond->SourceType >= CONDITION_SOURCE_TYPE_MAX)
         {
-            ConditionTypeContainer mTypeMap;
-            ConditionStore[cond->SourceType] = mTypeMap; // add new empty list for SourceType
-        }
-
-        // make sure we have a condition list for our SourceType's entry
-        if (ConditionStore[cond->SourceType].find(cond->SourceEntry) == ConditionStore[cond->SourceType].end())
-        {
-            ConditionList mCondList;
-            ConditionStore[cond->SourceType][cond->SourceEntry] = mCondList;
+            LOG_ERROR("sql.sql", "Invalid ConditionSourceType {} in `condition` table, ignoring.", uint32(cond->SourceType));
+            delete cond;
+            continue;
         }
 
         // add new Condition to storage based on Type/Entry
@@ -1305,6 +1532,17 @@ void ConditionMgr::LoadConditions(bool isReload)
 
     LOG_INFO("server.loading", ">> Loaded {} conditions in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
+}
+
+void ConditionMgr::AddItemConditionId(Condition const& cond)
+{
+    if (cond.ConditionType == CONDITION_ITEM || cond.ConditionType == CONDITION_ITEM_EQUIPPED)
+        _itemConditionIds.insert(cond.ConditionValue1);
+
+    // A gem comes and goes with the item it sits in, so then every item counts
+    if (cond.ConditionType == CONDITION_ITEM_EQUIPPED)
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(cond.ConditionValue1))
+            _hasGemCondition |= proto->GemProperties != 0;
 }
 
 bool ConditionMgr::addToLootTemplate(Condition* cond, LootTemplate* loot)
@@ -1338,7 +1576,7 @@ bool ConditionMgr::addToGossipMenus(Condition* cond)
         }
     }
 
-    LOG_ERROR("sql.sql", "addToGossipMenus: GossipMenu {} not found", cond->SourceGroup);
+    LOG_ERROR("sql.sql", "addToGossipMenus: GossipMenu {} Text {} not found", cond->SourceGroup, cond->SourceEntry);
     return false;
 }
 
@@ -1365,12 +1603,12 @@ bool ConditionMgr::addToSpellImplicitTargetConditions(Condition* cond)
 {
     uint32            conditionEffMask = cond->SourceGroup;
     SpellInfo*        spellInfo        = const_cast<SpellInfo*>(sSpellMgr->AssertSpellInfo(cond->SourceEntry));
-    std::list<uint32> sharedMasks;
+    std::vector<uint32> sharedMasks;
     for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
     {
         // check if effect is already a part of some shared mask
         bool found = false;
-        for (std::list<uint32>::iterator itr = sharedMasks.begin(); itr != sharedMasks.end(); ++itr)
+        for (std::vector<uint32>::iterator itr = sharedMasks.begin(); itr != sharedMasks.end(); ++itr)
         {
             if ((1 << i) & *itr)
             {
@@ -1392,7 +1630,7 @@ bool ConditionMgr::addToSpellImplicitTargetConditions(Condition* cond)
         sharedMasks.push_back(sharedMask);
     }
 
-    for (std::list<uint32>::iterator itr = sharedMasks.begin(); itr != sharedMasks.end(); ++itr)
+    for (std::vector<uint32>::iterator itr = sharedMasks.begin(); itr != sharedMasks.end(); ++itr)
     {
         // some effect indexes should have same data
         if (uint32 commonMask = *itr & conditionEffMask)
@@ -1765,9 +2003,15 @@ bool ConditionMgr::isSourceTypeValid(Condition* cond)
             return false;
         }
         break;
-    case CONDITION_SOURCE_TYPE_UNUSED_20:
-        LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_UNUSED_20 is not in use. SourceEntry = ({}), skipped", cond->SourceEntry);
+    case CONDITION_SOURCE_TYPE_GOSSIP_HELLO:
+    {
+        if (!sObjectMgr->GetCreatureTemplate(cond->SourceEntry))
+        {
+            LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_GOSSIP_HELLO: creature entry {} in `condition` table does not exist in `creature_template`, ignoring.", cond->SourceEntry);
+            return false;
+        }
         break;
+    }
     case CONDITION_SOURCE_TYPE_VEHICLE_SPELL:
     case CONDITION_SOURCE_TYPE_SPELL_CLICK_EVENT:
         if (!sObjectMgr->GetCreatureTemplate(cond->SourceGroup))
@@ -1815,6 +2059,68 @@ bool ConditionMgr::isSourceTypeValid(Condition* cond)
             LOG_ERROR("sql.sql", "SourceType {}, SourceEntry {} in `condition` table, does not exist in `item_template`, ignoring.", cond->SourceType, cond->SourceEntry);
             return false;
         }
+        break;
+    }
+    case CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY:
+    {
+        if (cond->SourceGroup > 1)
+        {
+            LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY has invalid SourceGroup {} for SourceEntry {}, expected 0 (creature) or 1 (gameobject)", cond->SourceGroup, cond->SourceEntry);
+            return false;
+        }
+
+        if (cond->SourceEntry <= 0)
+        {
+            LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY has invalid SourceEntry {}, expected a positive entry id.", cond->SourceEntry);
+            return false;
+        }
+
+        if (cond->SourceGroup == 0 && !sObjectMgr->GetCreatureTemplate(uint32(cond->SourceEntry)))
+        {
+            LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY points to non-existing creature entry {}, skipped.", cond->SourceEntry);
+            return false;
+        }
+
+        if (cond->SourceGroup == 1 && !sObjectMgr->GetGameObjectTemplate(uint32(cond->SourceEntry)))
+        {
+            LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY points to non-existing gameobject entry {}, skipped.", cond->SourceEntry);
+            return false;
+        }
+
+        if (cond->SourceId)
+        {
+            if (cond->SourceGroup == 0)
+            {
+                CreatureData const* data = sObjectMgr->GetCreatureData(cond->SourceId);
+                if (!data)
+                {
+                    LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY points to non-existing creature guid {}, skipped.", cond->SourceId);
+                    return false;
+                }
+
+                if (data->id != uint32(cond->SourceEntry))
+                {
+                    LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY has creature guid {} that does not match SourceEntry {}, skipped.", cond->SourceId, cond->SourceEntry);
+                    return false;
+                }
+            }
+            else
+            {
+                GameObjectData const* data = sObjectMgr->GetGameObjectData(cond->SourceId);
+                if (!data)
+                {
+                    LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY points to non-existing gameobject guid {}, skipped.", cond->SourceId);
+                    return false;
+                }
+
+                if (data->id != uint32(cond->SourceEntry))
+                {
+                    LOG_ERROR("sql.sql", "CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY has gameobject guid {} that does not match SourceEntry {}, skipped.", cond->SourceId, cond->SourceEntry);
+                    return false;
+                }
+            }
+        }
+
         break;
     }
     case CONDITION_SOURCE_TYPE_GOSSIP_MENU:
@@ -1955,7 +2261,10 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
             return false;
         }
 
-        if (cond->ConditionValue2 < 1 || cond->ConditionValue2 > sWorld->GetConfigMaxSkillValue())
+        // A lower MaxPlayerLevel must not drop WotLK skill conditions: a dropped condition lifts its
+        // restriction, while a kept one simply fails until the level cap is raised.
+        uint32 const maxSkillValue = std::max<uint32>(MAX_CONDITION_SKILL_VALUE, sWorld->GetConfigMaxSkillValue());
+        if (cond->ConditionValue2 < 1 || cond->ConditionValue2 > maxSkillValue)
         {
             LOG_ERROR("sql.sql", "Skill condition specifies invalid skill value ({}), skipped", cond->ConditionValue2);
             return false;
@@ -2040,9 +2349,9 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
     }
     case CONDITION_RACE:
     {
-        if (!(cond->ConditionValue1 & RACEMASK_ALL_PLAYABLE))
+        if (!(cond->ConditionValue1 & sRaceMgr->GetPlayableRaceMask()))
         {
-            LOG_ERROR("sql.sql", "Race condition has non existing racemask ({}), skipped", cond->ConditionValue1 & ~RACEMASK_ALL_PLAYABLE);
+            LOG_ERROR("sql.sql", "Race condition has non existing racemask ({}), skipped", cond->ConditionValue1 & ~sRaceMgr->GetPlayableRaceMask());
             return false;
         }
 
@@ -2156,7 +2465,7 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
             {
                 if (CreatureData const* creatureData = sObjectMgr->GetCreatureData(cond->ConditionValue3))
                 {
-                    if (cond->ConditionValue2 && creatureData->id1 != cond->ConditionValue2)
+                    if (cond->ConditionValue2 && creatureData->id != cond->ConditionValue2)
                     {
                         LOG_ERROR("sql.sql", "ObjectEntryGuid condition has guid {} set but does not match creature entry ({}), skipped", cond->ConditionValue3, cond->ConditionValue2);
                         return false;
@@ -2380,7 +2689,7 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
     }
     case CONDITION_QUEST_OBJECTIVE_PROGRESS:
     {
-        const Quest* quest = sObjectMgr->GetQuestTemplate(cond->ConditionValue1);
+        Quest const* quest = sObjectMgr->GetQuestTemplate(cond->ConditionValue1);
         if (!quest)
         {
             LOG_ERROR("sql.sql", "CONDITION_QUEST_OBJECTIVE_PROGRESS points to non-existing quest ({}), skipped.", cond->ConditionValue1);
@@ -2444,6 +2753,20 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
             return false;
         }
         break;
+    case CONDITION_PLAYER_QUEUED_RANDOM_DUNGEON:
+        if (cond->ConditionValue1 > 1)
+        {
+            LOG_ERROR("sql.sql", "RandomDungeon condition has useless data in value1 ({}).", cond->ConditionValue1);
+            return false;
+        }
+        if (cond->ConditionValue2 >= MAX_DIFFICULTY)
+        {
+            LOG_ERROR("sql.sql", "RandomDungeon condition has invalid difficulty in value2 ({}).", cond->ConditionValue1);
+            return false;
+        }
+        if (cond->ConditionValue3)
+            LOG_ERROR("sql.sql", "RandomDungeon condition has useless data in value3 ({}).", cond->ConditionValue3);
+        break;
     case CONDITION_PET_TYPE:
         if (cond->ConditionValue1 >= (1 << MAX_PET_TYPE))
         {
@@ -2454,6 +2777,7 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
     case CONDITION_TAXI:
     case CONDITION_IN_WATER:
     case CONDITION_CHARMED:
+    case CONDITION_UNIT_IN_COMBAT:
     default:
         break;
     }
@@ -2470,17 +2794,16 @@ void ConditionMgr::Clean()
 
     ConditionReferenceStore.clear();
 
-    for (ConditionContainer::iterator itr = ConditionStore.begin(); itr != ConditionStore.end(); ++itr)
+    for (ConditionTypeContainer& typeContainer : ConditionStore)
     {
-        for (ConditionTypeContainer::iterator it = itr->second.begin(); it != itr->second.end(); ++it)
+        for (ConditionTypeContainer::iterator it = typeContainer.begin(); it != typeContainer.end(); ++it)
         {
-            for (ConditionList::const_iterator i = it->second.begin(); i != it->second.end(); ++i) delete *i;
+            for (ConditionList::const_iterator i = it->second.begin(); i != it->second.end(); ++i)
+                delete *i;
             it->second.clear();
         }
-        itr->second.clear();
+        typeContainer.clear();
     }
-
-    ConditionStore.clear();
 
     for (CreatureSpellConditionContainer::iterator itr = VehicleSpellConditionStore.begin(); itr != VehicleSpellConditionStore.end(); ++itr)
     {
@@ -2530,8 +2853,26 @@ void ConditionMgr::Clean()
 
     NpcVendorConditionContainerStore.clear();
 
+    for (auto& itr : ObjectVisibilityConditionStore)
+    {
+        for (auto& sourceIdConds : itr.second)
+        {
+            for (Condition* cond : sourceIdConds.second)
+                delete cond;
+
+            sourceIdConds.second.clear();
+        }
+
+        itr.second.clear();
+    }
+
+    ObjectVisibilityConditionStore.clear();
+    _itemConditionIds.clear();
+    _hasGemCondition = false;
+
     // this is a BIG hack, feel free to fix it if you can figure out the ConditionMgr ;)
-    for (std::list<Condition*>::const_iterator itr = AllocatedMemoryStore.begin(); itr != AllocatedMemoryStore.end(); ++itr) delete *itr;
+    for (Condition* cond : AllocatedMemoryStore)
+        delete cond;
 
     AllocatedMemoryStore.clear();
 }

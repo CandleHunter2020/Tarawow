@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,6 +16,7 @@
  */
 
 #include "Pet.h"
+#include "AreaDefines.h"
 #include "ArenaSpectator.h"
 #include "CharmInfo.h"
 #include "Common.h"
@@ -31,13 +32,16 @@
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
+#include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "Unit.h"
 #include "Util.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <utility>
 
-Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID() : ObjectGuid::Empty, true),
+Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID() : ObjectGuid::Empty),
     m_usedTalentCount(0),
     m_removed(false),
     m_owner(owner),
@@ -47,7 +51,7 @@ Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID
     m_auraRaidUpdateMask(0),
     m_loading(false),
     m_petRegenTimer(PET_FOCUS_REGEN_INTERVAL),
-    m_tempspellTarget(nullptr),
+    m_tempspellTarget(),
     m_tempoldTarget(),
     m_tempspellIsPositive(false),
     m_tempspell(0)
@@ -55,13 +59,14 @@ Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID
     ASSERT(m_owner && m_owner->IsPlayer());
 
     m_unitTypeMask |= UNIT_MASK_PET;
+    ResetSentPartyAuras();
 
     if (type == HUNTER_PET)
         m_unitTypeMask |= UNIT_MASK_HUNTER_PET;
 
-    if (!(m_unitTypeMask & UNIT_MASK_CONTROLABLE_GUARDIAN))
+    if (!(m_unitTypeMask & UNIT_MASK_CONTROLLABLE_GUARDIAN))
     {
-        m_unitTypeMask |= UNIT_MASK_CONTROLABLE_GUARDIAN;
+        m_unitTypeMask |= UNIT_MASK_CONTROLLABLE_GUARDIAN;
         InitCharmInfo();
     }
 
@@ -74,14 +79,14 @@ void Pet::AddToWorld()
     if (!IsInWorld())
     {
         ///- Register the pet for guid lookup
-        GetMap()->GetObjectsStore().Insert<Pet>(GetGUID(), this);
+        GetMap()->GetObjectsStore().Insert<Creature>(GetGUID(), this);
         Unit::AddToWorld();
         Motion_Initialize();
         AIM_Initialize();
     }
 
     // pussywizard: apply ICC buff to pets
-    if (GetOwnerGUID().IsPlayer() && GetMapId() == 631 && FindMap() && FindMap()->ToInstanceMap() && FindMap()->ToInstanceMap()->GetInstanceScript() && FindMap()->ToInstanceMap()->GetInstanceScript()->GetData(251 /*DATA_BUFF_AVAILABLE*/))
+    if (GetOwnerGUID().IsPlayer() && GetMapId() == MAP_ICECROWN_CITADEL && FindMap() && FindMap()->ToInstanceMap() && FindMap()->ToInstanceMap()->GetInstanceScript() && FindMap()->ToInstanceMap()->GetInstanceScript()->GetData(251 /*DATA_BUFF_AVAILABLE*/))
         if (Unit* owner = GetOwner())
             if (Player* plr = owner->ToPlayer())
             {
@@ -125,7 +130,7 @@ void Pet::RemoveFromWorld()
     {
         ///- Don't call the function for Creature, normal mobs + totems go in a different storage
         Unit::RemoveFromWorld();
-        GetMap()->GetObjectsStore().Remove<Pet>(GetGUID());
+        GetMap()->GetObjectsStore().Remove<Creature>(GetGUID());
     }
 }
 
@@ -237,7 +242,7 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         return false;
 
     bool forceLoadFromDB = false;
-    sScriptMgr->OnBeforeLoadPetFromDB(owner, petEntry, petnumber, current, forceLoadFromDB);
+    sScriptMgr->OnPlayerBeforeLoadPetFromDB(owner, petEntry, petnumber, current, forceLoadFromDB);
 
     if (!forceLoadFromDB && (owner->IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_PET) && !owner->CanSeeDKPet())) // DK Pet exception
         return false;
@@ -306,12 +311,6 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
     {
         case SUMMON_PET:
             petlevel = owner->GetLevel();
-
-            if (IsPetGhoul())
-                SetUInt32Value(UNIT_FIELD_BYTES_0, 0x400); // class = rogue
-            else
-                SetUInt32Value(UNIT_FIELD_BYTES_0, 0x800); // class = mage
-
             ReplaceAllUnitFlags(UNIT_FLAG_PLAYER_CONTROLLED); // this enables popup window (pet dismiss, cancel)
             break;
         case HUNTER_PET:
@@ -439,7 +438,9 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         {
             _LoadSpells(holder.GetPreparedResult(PetLoadQueryHolder::SPELLS));
             InitTalentForLevel(); // re-init to check talent count
-            _LoadSpellCooldowns(holder.GetPreparedResult(PetLoadQueryHolder::COOLDOWNS));
+            if (PreparedQueryResult cooldownsResult = holder.GetPreparedResult(PetLoadQueryHolder::COOLDOWNS))
+                GetSpellHistory()->LoadFromDB<Pet>(std::move(cooldownsResult));
+
             LearnPetPassives();
             InitLevelupSpellsForLevel();
             if (GetMap()->IsBattleArena())
@@ -496,7 +497,7 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         }
 
         // must be after SetMinion (owner guid check)
-        //LoadTemplateImmunities();
+        LoadTemplateImmunities(0);
         //LoadMechanicTemplateImmunity();
         m_loading = false;
     });
@@ -510,10 +511,28 @@ void Pet::SavePetToDB(PetSaveMode mode)
     if (!GetOwnerGUID().IsPlayer())
         return;
 
-    // dont allow to save pet when it is loaded, possibly bugs action bar!, save only fully controlled creature
+    // save only fully controlled creature
     Player* owner = GetOwner()->ToPlayer();
-    if (!owner || m_loading || !GetEntry() || !isControlled())
+    if (!owner || !GetEntry() || !isControlled())
         return;
+
+    // Spells and auras are not loaded yet and saving them would wipe the stored ones,
+    // but the caller still updates the pet stable, so a slot change or deletion must reach the DB.
+    if (m_loading)
+    {
+        if (mode == PET_SAVE_AS_DELETED)
+            DeleteFromDB(m_charmInfo->GetPetNumber());
+        else if (mode > PET_SAVE_AS_CURRENT)
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
+            stmt->SetData(0, uint8(mode));
+            stmt->SetData(1, GetOwnerGUID().GetCounter());
+            stmt->SetData(2, m_charmInfo->GetPetNumber());
+            CharacterDatabase.Execute(stmt);
+        }
+
+        return;
+    }
 
     // not save pet as current if another pet temporary unsummoned
     if (mode == PET_SAVE_AS_CURRENT && owner->GetTemporaryUnsummonedPetNumber() &&
@@ -539,7 +558,9 @@ void Pet::SavePetToDB(PetSaveMode mode)
         RemoveAllAuras();
 
     _SaveSpells(trans);
-    _SaveSpellCooldowns(trans);
+    if (HasSpellHistory())
+        GetSpellHistory()->SaveToDB<Pet>(trans);
+
     CharacterDatabase.CommitTransaction(trans);
 
     // current/stable/not_in_slot
@@ -562,13 +583,27 @@ void Pet::SavePetToDB(PetSaveMode mode)
             stmt->SetData(2, uint8(PET_SAVE_LAST_STABLE_SLOT));
             trans->Append(stmt);
         }
+        // other pets keep their rows when unsummoned, so only move them out of the current slot
+        else if (mode == PET_SAVE_AS_CURRENT)
+        {
+            stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_SLOT_EXCLUDE_ID);
+            stmt->SetData(0, uint8(PET_SAVE_NOT_IN_SLOT));
+            stmt->SetData(1, ownerLowGUID);
+            stmt->SetData(2, uint8(PET_SAVE_AS_CURRENT));
+            stmt->SetData(3, m_charmInfo->GetPetNumber());
+            trans->Append(stmt);
+        }
 
         // save pet
         std::string actionBar = GenerateActionBarData();
 
         if (owner->GetPetStable()->CurrentPet && owner->GetPetStable()->CurrentPet->PetNumber == m_charmInfo->GetPetNumber())
         {
-            FillPetInfo(&owner->GetPetStable()->CurrentPet.value());
+            PetStable::PetInfo& petInfo = owner->GetPetStable()->CurrentPet.value();
+            FillPetInfo(&petInfo);
+            // RemoveAllAuras above can lower max health and mana, clamping both; the next summon reads this cache
+            petInfo.Health = curhealth;
+            petInfo.Mana = curmana;
         }
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CHAR_PET);
@@ -697,7 +732,7 @@ void Pet::Update(uint32 diff)
                     }
                 }
 
-                if (m_duration > 0s)
+                if (m_duration > 0ms)
                 {
                     if (m_duration > _diff)
                         m_duration -= _diff;
@@ -713,133 +748,14 @@ void Pet::Update(uint32 diff)
                 if (getPowerType() == POWER_FOCUS)
                 {
                     m_petRegenTimer -= _diff;
-                    if (m_petRegenTimer <= 0s)
+                    if (m_petRegenTimer <= 0ms)
                     {
                         m_petRegenTimer += PET_FOCUS_REGEN_INTERVAL;
                         Regenerate(POWER_FOCUS);
                     }
                 }
 
-                if (m_tempspell)
-                {
-                    Unit* tempspellTarget = m_tempspellTarget;
-                    Unit* tempoldTarget = nullptr;
-
-                    if (!m_tempoldTarget.IsEmpty())
-                        tempoldTarget = ObjectAccessor::GetUnit(*this, m_tempoldTarget);
-
-                    bool tempspellIsPositive = m_tempspellIsPositive;
-                    uint32 tempspell = m_tempspell;
-                    Unit* charmer = GetCharmerOrOwner();
-                    if (!charmer)
-                        return;
-
-                    if (!GetCharmInfo())
-                        return;
-
-                    if (tempspellTarget && tempspellTarget->IsAlive())
-                    {
-                        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(tempspell);
-                        if (!spellInfo)
-                            return;
-                        float max_range = GetSpellMaxRangeForTarget(tempspellTarget, spellInfo);
-                        if (spellInfo->RangeEntry->Flags == SPELL_RANGE_MELEE)
-                            max_range -= 2 * MIN_MELEE_REACH;
-
-                        if (IsWithinLOSInMap(tempspellTarget) && GetDistance(tempspellTarget) < max_range)
-                        {
-                            if (!GetCharmInfo()->GetGlobalCooldownMgr().HasGlobalCooldown(spellInfo) && !HasSpellCooldown(tempspell))
-                            {
-                                StopMoving();
-                                GetMotionMaster()->Clear(false);
-                                GetMotionMaster()->MoveIdle();
-
-                                GetCharmInfo()->SetIsAtStay(true);
-                                GetCharmInfo()->SetIsCommandFollow(false);
-                                GetCharmInfo()->SetIsFollowing(false);
-                                GetCharmInfo()->SetIsReturning(false);
-                                GetCharmInfo()->SaveStayPosition(true);
-
-                                AddSpellCooldown(tempspell, 0, spellInfo->IsCooldownStartedOnEvent() ? infinityCooldownDelay : 0);
-
-                                CastSpell(tempspellTarget, tempspell, false);
-                                m_tempspell = 0;
-                                m_tempspellTarget = nullptr;
-
-                                if (tempspellIsPositive)
-                                {
-                                    if (tempoldTarget && tempoldTarget->IsAlive())
-                                    {
-                                        GetCharmInfo()->SetIsCommandAttack(true);
-                                        GetCharmInfo()->SetIsAtStay(false);
-                                        GetCharmInfo()->SetIsFollowing(false);
-                                        GetCharmInfo()->SetIsCommandFollow(false);
-                                        GetCharmInfo()->SetIsReturning(false);
-
-                                        if (ToCreature() && ToCreature()->IsAIEnabled)
-                                            ToCreature()->AI()->AttackStart(tempoldTarget);
-                                    }
-                                    else
-                                    {
-                                        if (IsAIEnabled)
-                                            AI()->PetStopAttack();
-                                        else
-                                        {
-                                            GetCharmInfo()->SetCommandState(COMMAND_FOLLOW);
-                                            GetCharmInfo()->SetIsCommandAttack(false);
-                                            GetCharmInfo()->SetIsAtStay(false);
-                                            GetCharmInfo()->SetIsReturning(true);
-                                            GetCharmInfo()->SetIsCommandFollow(true);
-                                            GetCharmInfo()->SetIsFollowing(false);
-                                            GetMotionMaster()->MoveFollow(charmer, PET_FOLLOW_DIST, GetFollowAngle());
-                                        }
-                                    }
-
-                                    m_tempoldTarget = ObjectGuid::Empty;
-                                    m_tempspellIsPositive = false;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        m_tempspell = 0;
-                        m_tempspellTarget = nullptr;
-                        m_tempoldTarget = ObjectGuid::Empty;
-                        m_tempspellIsPositive = false;
-
-                        Unit* victim = charmer->GetVictim();
-                        if (victim && victim->IsAlive())
-                        {
-                            StopMoving();
-                            GetMotionMaster()->Clear(false);
-                            GetMotionMaster()->MoveIdle();
-
-                            GetCharmInfo()->SetIsCommandAttack(true);
-                            GetCharmInfo()->SetIsAtStay(false);
-                            GetCharmInfo()->SetIsFollowing(false);
-                            GetCharmInfo()->SetIsCommandFollow(false);
-                            GetCharmInfo()->SetIsReturning(false);
-
-                            if (ToCreature() && ToCreature()->IsAIEnabled)
-                                ToCreature()->AI()->AttackStart(victim);
-                        }
-                        else
-                        {
-                            StopMoving();
-                            GetMotionMaster()->Clear(false);
-                            GetMotionMaster()->MoveIdle();
-
-                            GetCharmInfo()->SetCommandState(COMMAND_FOLLOW);
-                            GetCharmInfo()->SetIsCommandAttack(false);
-                            GetCharmInfo()->SetIsAtStay(false);
-                            GetCharmInfo()->SetIsReturning(true);
-                            GetCharmInfo()->SetIsCommandFollow(true);
-                            GetCharmInfo()->SetIsFollowing(false);
-                            GetMotionMaster()->MoveFollow(charmer, PET_FOLLOW_DIST, GetFollowAngle());
-                        }
-                    }
-                }
+                CastPendingSpell();
 
                 if (getPetType() == HUNTER_PET)
                 {
@@ -858,6 +774,148 @@ void Pet::Update(uint32 diff)
     }
 
     Creature::Update(diff);
+}
+
+void Pet::CastPendingSpell()
+{
+    if (!m_tempspell)
+        return;
+
+    Unit* tempSpellTarget = nullptr;
+    if (!m_tempspellTarget.IsEmpty())
+        tempSpellTarget = ObjectAccessor::GetUnit(*this, m_tempspellTarget);
+
+    Unit* tempOldTarget = nullptr;
+    if (!m_tempoldTarget.IsEmpty())
+        tempOldTarget = ObjectAccessor::GetUnit(*this, m_tempoldTarget);
+
+    bool tempSpellIsPositive = m_tempspellIsPositive;
+    uint32 tempSpell = m_tempspell;
+    Unit* charmer = GetCharmerOrOwner();
+    if (!charmer)
+        return;
+
+    CharmInfo* charmInfo = GetCharmInfo();
+    if (!charmInfo)
+        return;
+
+    if (!tempSpellTarget || !tempSpellTarget->IsAlive())
+    {
+        m_tempspell = 0;
+        m_tempspellTarget = ObjectGuid::Empty;
+        m_tempoldTarget = ObjectGuid::Empty;
+        m_tempspellIsPositive = false;
+
+        Unit* victim = charmer->GetVictim();
+
+        StopMoving();
+        GetMotionMaster()->Clear(false);
+        GetMotionMaster()->MoveIdle();
+
+        if (victim && victim->IsAlive())
+        {
+            charmInfo->SetIsCommandAttack(true);
+            charmInfo->SetIsAtStay(false);
+            charmInfo->SetIsFollowing(false);
+            charmInfo->SetIsCommandFollow(false);
+            charmInfo->SetIsReturning(false);
+
+            if (ToCreature() && ToCreature()->IsAIEnabled)
+                ToCreature()->AI()->AttackStart(victim);
+        }
+        else
+        {
+            charmInfo->SetCommandState(COMMAND_FOLLOW);
+            charmInfo->SetIsCommandAttack(false);
+            charmInfo->SetIsAtStay(false);
+            charmInfo->SetIsFollowing(false);
+            charmInfo->SetIsCommandFollow(true);
+            charmInfo->SetIsReturning(true);
+
+            GetMotionMaster()->MoveFollow(charmer, PET_FOLLOW_DIST, GetFollowAngle());
+        }
+
+        return;
+    }
+
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(tempSpell);
+    if (!spellInfo)
+        return;
+
+    float maxRange = GetSpellMaxRangeForTarget(tempSpellTarget, spellInfo);
+    if (spellInfo->RangeEntry->Flags == SPELL_RANGE_MELEE)
+        maxRange -= 2 * MIN_MELEE_REACH;
+
+    if (!IsWithinLOSInMap(tempSpellTarget) || GetDistance(tempSpellTarget) >= maxRange)
+        return;
+
+    if (GetSpellHistory()->HasGlobalCooldown(spellInfo) || GetSpellHistory()->HasCooldown(tempSpell))
+        return;
+
+    StopMoving();
+    GetMotionMaster()->Clear(false);
+    GetMotionMaster()->MoveIdle();
+
+    charmInfo->SetIsAtStay(true);
+    charmInfo->SetIsCommandFollow(false);
+    charmInfo->SetIsFollowing(false);
+    charmInfo->SetIsReturning(false);
+    charmInfo->SaveStayPosition(true);
+
+    CastSpell(tempSpellTarget, tempSpell, false);
+    m_tempspell = 0;
+    m_tempspellTarget = ObjectGuid::Empty;
+
+    if (tempSpellIsPositive)
+    {
+        if (tempOldTarget && tempOldTarget->IsAlive())
+        {
+            charmInfo->SetIsCommandAttack(true);
+            charmInfo->SetIsAtStay(false);
+            charmInfo->SetIsFollowing(false);
+            charmInfo->SetIsCommandFollow(false);
+            charmInfo->SetIsReturning(false);
+
+            if (ToCreature() && ToCreature()->IsAIEnabled)
+                ToCreature()->AI()->AttackStart(tempOldTarget);
+        }
+        else
+        {
+            if (IsAIEnabled)
+            {
+                // Do not use PetStopAttack here: it interrupts the spell just started above.
+                AttackStop();
+                charmInfo->SetIsCommandAttack(false);
+                charmInfo->SetIsAtStay(false);
+                charmInfo->SetIsFollowing(false);
+                charmInfo->SetIsReturning(false);
+            }
+            else
+            {
+                charmInfo->SetCommandState(COMMAND_FOLLOW);
+                charmInfo->SetIsCommandAttack(false);
+                charmInfo->SetIsAtStay(false);
+                charmInfo->SetIsFollowing(false);
+                charmInfo->SetIsCommandFollow(true);
+                charmInfo->SetIsReturning(true);
+
+                GetMotionMaster()->MoveFollow(charmer, PET_FOLLOW_DIST, GetFollowAngle());
+            }
+        }
+
+        m_tempoldTarget = ObjectGuid::Empty;
+        m_tempspellIsPositive = false;
+    }
+    else if (HasReactState(REACT_PASSIVE) && charmInfo->HasCommandState(COMMAND_FOLLOW))
+    {
+        // Do not use PetStopAttack here: it interrupts the spell just started above.
+        // Once the cast finishes, PetAI will see no victim and resume following the owner.
+        AttackStop();
+        charmInfo->SetIsCommandAttack(false);
+        charmInfo->SetIsAtStay(false);
+        charmInfo->SetIsFollowing(false);
+        charmInfo->SetIsReturning(false);
+    }
 }
 
 void Pet::LoseHappiness()
@@ -1029,7 +1087,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
     Unit* owner = GetOwner();
     if (!owner) // just to be sure, asynchronous now
     {
-        DespawnOrUnsummon(1000);
+        DespawnOrUnsummon(1s);
         return false;
     }
 
@@ -1037,7 +1095,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
     PetType petType = MAX_PET_TYPE;
     if (owner->IsPlayer())
     {
-        sScriptMgr->OnBeforeGuardianInitStatsForLevel(owner->ToPlayer(), this, cinfo, petType);
+        sScriptMgr->OnPlayerBeforeGuardianInitStatsForLevel(owner->ToPlayer(), this, cinfo, petType);
 
         if (IsPet())
         {
@@ -1063,6 +1121,8 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
 
         if (petType == HUNTER_PET || petType == SUMMON_PET)
         {
+            // The client plays the walk animation up to twice the walk speed, so a fast template walk hides the run
+            SetSpeed(MOVE_WALK, 1.0f);
             SetSpeed(MOVE_RUN, 1.15f);
         }
     }
@@ -1078,7 +1138,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         SetMeleeDamageSchool(SpellSchools(cinfo->dmgschool));
     }
 
-    SetModifierValue(UNIT_MOD_ARMOR, BASE_VALUE, float(petlevel * 50));
+    SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, float(petlevel * 50));
 
     uint32 attackTime = BASE_ATTACK_TIME;
     if (!owner->IsClass(CLASS_HUNTER, CLASS_CONTEXT_PET) && cinfo->BaseAttackTime >= 1000)
@@ -1097,7 +1157,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
     // xinef: hunter pets should not inherit template resistances
     if (!IsHunterPet())
         for (uint8 i = SPELL_SCHOOL_HOLY; i < MAX_SPELL_SCHOOL; ++i)
-            SetModifierValue(UnitMods(UNIT_MOD_RESISTANCE_START + i), BASE_VALUE, float(cinfo->resistance[i]));
+            SetStatFlatModifier(UnitMods(UNIT_MOD_RESISTANCE_START + i), BASE_VALUE, float(cinfo->resistance[i]));
 
     //health, mana, armor and resistance
     PetLevelInfo const* pInfo = sObjectMgr->GetPetLevelInfo(creature_ID, petlevel);
@@ -1114,15 +1174,15 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         }
 
         SetCreateHealth(pInfo->health*factorHealth);
-        SetModifierValue(UNIT_MOD_HEALTH, BASE_VALUE, (float)pInfo->health);
+        SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, (float)pInfo->health);
         if (petType != HUNTER_PET) //hunter pet use focus
         {
             SetCreateMana(pInfo->mana);
-            SetModifierValue(UNIT_MOD_MANA, BASE_VALUE, (float)pInfo->mana);
+            SetStatFlatModifier(UNIT_MOD_MANA, BASE_VALUE, (float)pInfo->mana);
         }
 
         if (pInfo->armor > 0)
-            SetModifierValue(UNIT_MOD_ARMOR, BASE_VALUE, float(pInfo->armor));
+            SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, float(pInfo->armor));
 
         for (uint8 stat = 0; stat < MAX_STATS; ++stat)
             SetCreateStat(Stats(stat), float(pInfo->stats[stat]));
@@ -1141,9 +1201,9 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         }
 
         SetCreateHealth(std::max<uint32>(1, stats->BaseHealth[cinfo->expansion]*factorHealth));
-        SetModifierValue(UNIT_MOD_HEALTH, BASE_VALUE, GetCreateHealth());
+        SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, GetCreateHealth());
         SetCreateMana(stats->BaseMana * factorMana);
-        SetModifierValue(UNIT_MOD_MANA, BASE_VALUE, GetCreateMana());
+        SetStatFlatModifier(UNIT_MOD_MANA, BASE_VALUE, GetCreateMana());
 
         // xinef: added some multipliers so debuffs can affect pets in any way...
         SetCreateStat(STAT_STRENGTH, 22);
@@ -1177,24 +1237,6 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
 
                 switch (GetEntry())
                 {
-                    case NPC_FELGUARD:
-                        {
-                            // xinef: Glyph of Felguard, so ugly im crying... no appropriate spell
-                            if (AuraEffect* aurEff = owner->GetAuraEffectDummy(SPELL_GLYPH_OF_FELGUARD))
-                            {
-                                HandleStatModifier(UNIT_MOD_ATTACK_POWER, TOTAL_PCT, aurEff->GetAmount(), true);
-                            }
-
-                            break;
-                        }
-                    case NPC_VOIDWALKER:
-                        {
-                            if (AuraEffect* aurEff = owner->GetAuraEffectDummy(SPELL_GLYPH_OF_VOIDWALKER))
-                            {
-                                HandleStatModifier(UNIT_MOD_STAT_STAMINA, TOTAL_PCT, aurEff->GetAmount(), true);
-                            }
-                            break;
-                        }
                     case NPC_WATER_ELEMENTAL_PERM:
                         {
                             AddAura(SPELL_PET_AVOIDANCE, this);
@@ -1216,11 +1258,15 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                         {
                             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel * 3.5f - petlevel));
                             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel * 3.5f + petlevel));
-                            AddAura(SPELL_PET_AVOIDANCE, this);
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
+                            AddAura(SPELL_SUMMON_HEAL, this);
+                            AddAura(SPELL_FIRE_ELEMENTAL_FIRE_SHIELD, this);
+                            AddAura(SPELL_DK_AVOIDANCE, this);
+                            AddAura(SPELL_ORC_RACIAL_COMMAND_SHAMAN, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_03, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_01, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_02, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_03, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_04, this);
                             break;
                         }
@@ -1228,11 +1274,15 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                         {
                             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel * 2.0f - petlevel));
                             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel * 2.0f + petlevel));
-                            AddAura(SPELL_PET_AVOIDANCE, this);
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
+                            AddAura(SPELL_SUMMON_HEAL, this);
+                            AddAura(SPELL_EARTH_ELEMENTAL_THREAT, this);
+                            AddAura(SPELL_DK_AVOIDANCE, this);
+                            AddAura(SPELL_ORC_RACIAL_COMMAND_SHAMAN, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_03, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_01, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_02, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_03, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_04, this);
                             break;
                         }
@@ -1348,11 +1398,14 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                                 SetCreateMana(28 + 10 * petlevel);
                                 SetCreateHealth(28 + 30 * petlevel);
                             }
-
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
+                            AddAura(SPELL_SUMMON_HEAL, this);
                             AddAura(SPELL_DK_PET_SCALING_01, this);
                             AddAura(SPELL_DK_PET_SCALING_02, this);
                             AddAura(SPELL_DK_PET_SCALING_03, this);
+                            AddAura(SPELL_NIGHT_OF_THE_DEAD_AVOIDANCE, this);
+                            AddAura(SPELL_ORC_RACIAL_COMMAND_DK, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_03, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
                             break;
                         }
                     case NPC_BLOODWORM:
@@ -1368,11 +1421,11 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                         }
                     case NPC_ARMY_OF_THE_DEAD:
                         {
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
-                            AddAura(SPELL_DK_PET_SCALING_01, this);
+                            AddAura(SPELL_DK_ARMY_OF_THE_DEAD_PASSIVE, this);
                             AddAura(SPELL_DK_PET_SCALING_02, this);
                             AddAura(SPELL_DK_PET_SCALING_03, this);
-                            AddAura(SPELL_PET_AVOIDANCE, this);
+                            AddAura(SPELL_DK_AVOIDANCE, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
 
                             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel - (petlevel / 4)));
                             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel + (petlevel / 4)));
@@ -1404,9 +1457,9 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         // 100% energy after summon
         SetPower(POWER_ENERGY, GetMaxPower(POWER_ENERGY));
 
-        // xinef: fixes orc death knight command racial
-        if (owner->getRace() == RACE_ORC)
-            CastSpell(this, SPELL_ORC_RACIAL_COMMAND_DK, true, nullptr, nullptr, owner->GetGUID());
+        AddAura(SPELL_ORC_RACIAL_COMMAND_DK, this);
+
+        AddAura(SPELL_RISEN_GHOUL_SELF_STUN, this);
 
         // Avoidance, Night of the Dead
         if (Aura* aur = AddAura(SPELL_NIGHT_OF_THE_DEAD_AVOIDANCE, this))
@@ -1414,13 +1467,11 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                 if (aur->GetEffect(0))
                     aur->GetEffect(0)->SetAmount(-aurEff->GetSpellInfo()->Effects[EFFECT_2].CalcValue());
 
-        AddAura(SPELL_HUNTER_PET_SCALING_04, this);
-        // Added to perm ghoul by default
-        if (!IsPet())
-        {
-            AddAura(SPELL_DK_PET_SCALING_01, this);
-            AddAura(SPELL_DK_PET_SCALING_02, this);
-        }
+        AddAura(SPELL_DK_PET_SCALING_01, this);
+        AddAura(SPELL_DK_PET_SCALING_02, this);
+        AddAura(SPELL_DK_PET_SCALING_03, this);
+        AddAura(SPELL_PET_SCALING_MASTER_03, this);
+        AddAura(SPELL_PET_SCALING_MASTER_06, this);
     }
 
     sScriptMgr->OnInitStatsForLevel(this, petlevel);
@@ -1431,7 +1482,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
     SetPower(POWER_MANA, GetMaxPower(POWER_MANA));
 
     if (owner->IsPlayer())
-        sScriptMgr->OnAfterGuardianInitStatsForLevel(owner->ToPlayer(), this);
+        sScriptMgr->OnPlayerAfterGuardianInitStatsForLevel(owner->ToPlayer(), this);
 
     return true;
 }
@@ -1470,84 +1521,6 @@ uint32 Pet::GetCurrentFoodBenefitLevel(uint32 itemlevel) const
         return 0;                                           //food too low level
 }
 
-void Pet::_LoadSpellCooldowns(PreparedQueryResult result)
-{
-    m_CreatureSpellCooldowns.clear();
-
-    if (result)
-    {
-        time_t curTime = GameTime::GetGameTime().count();
-
-        PacketCooldowns cooldowns;
-        WorldPacket data;
-
-        do
-        {
-            Field* fields = result->Fetch();
-
-            uint32 spell_id = fields[0].Get<uint32>();
-            uint16 category = fields[1].Get<uint16>();
-            time_t db_time  = time_t(fields[2].Get<uint32>());
-
-            if (!sSpellMgr->GetSpellInfo(spell_id))
-            {
-                LOG_ERROR("entities.pet", "Pet {} have unknown spell {} in `pet_spell_cooldown`, skipping.", m_charmInfo->GetPetNumber(), spell_id);
-                continue;
-            }
-
-            // skip outdated cooldown
-            if (db_time <= curTime)
-                continue;
-
-            uint32 cooldown = (db_time - curTime) * IN_MILLISECONDS;
-            cooldowns[spell_id] = cooldown;
-            _AddCreatureSpellCooldown(spell_id, category, cooldown);
-
-            LOG_DEBUG("entities.pet", "Pet (Number: {}) spell {} cooldown loaded ({} secs).", m_charmInfo->GetPetNumber(), spell_id, uint32(db_time - curTime));
-        } while (result->NextRow());
-
-        if (!cooldowns.empty() && GetOwner())
-        {
-            BuildCooldownPacket(data, SPELL_COOLDOWN_FLAG_NONE, cooldowns);
-            GetOwner()->GetSession()->SendPacket(&data);
-        }
-    }
-}
-
-void Pet::_SaveSpellCooldowns(CharacterDatabaseTransaction trans)
-{
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELL_COOLDOWNS);
-    stmt->SetData(0, m_charmInfo->GetPetNumber());
-    trans->Append(stmt);
-
-    time_t curTime = GameTime::GetGameTime().count();
-    uint32 curMSTime = GameTime::GetGameTimeMS().count();
-    uint32 infTime   = curMSTime + infinityCooldownDelayCheck;
-
-    // remove oudated and save active
-    CreatureSpellCooldowns::iterator itr, itr2;
-    for (itr = m_CreatureSpellCooldowns.begin(); itr != m_CreatureSpellCooldowns.end();)
-    {
-        itr2 = itr;
-        ++itr;
-
-        if (itr2->second.end <= curMSTime + 1000)
-        {
-            m_CreatureSpellCooldowns.erase(itr2);
-        }
-        else if (itr2->second.end <= infTime)
-        {
-            uint32 cooldown = ((itr2->second.end - curMSTime) / IN_MILLISECONDS) + curTime;
-            stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PET_SPELL_COOLDOWN);
-            stmt->SetData(0, m_charmInfo->GetPetNumber());
-            stmt->SetData(1, itr2->first);
-            stmt->SetData(2, itr2->second.category);
-            stmt->SetData(3, cooldown);
-            trans->Append(stmt);
-        }
-    }
-}
-
 void Pet::_LoadSpells(PreparedQueryResult result)
 {
     if (result)
@@ -1563,6 +1536,12 @@ void Pet::_LoadSpells(PreparedQueryResult result)
 
 void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
 {
+    // rewrite the whole spell book: pet numbers are recycled, so an incremental save would let a
+    // new pet inherit the rows of whichever pet held the number before it
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELLS);
+    stmt->SetData(0, m_charmInfo->GetPetNumber());
+    trans->Append(stmt);
+
     for (PetSpellMap::iterator itr = m_spells.begin(), next = m_spells.begin(); itr != m_spells.end(); itr = next)
     {
         ++next;
@@ -1571,41 +1550,18 @@ void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
         if (itr->second.type == PETSPELL_FAMILY)
             continue;
 
-        CharacterDatabasePreparedStatement* stmt;
-
-        switch (itr->second.state)
+        if (itr->second.state == PETSPELL_REMOVED)
         {
-            case PETSPELL_REMOVED:
-                stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELL_BY_SPELL);
-                stmt->SetData(0, m_charmInfo->GetPetNumber());
-                stmt->SetData(1, itr->first);
-                trans->Append(stmt);
-
-                m_spells.erase(itr);
-                continue;
-            case PETSPELL_CHANGED:
-                stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELL_BY_SPELL);
-                stmt->SetData(0, m_charmInfo->GetPetNumber());
-                stmt->SetData(1, itr->first);
-                trans->Append(stmt);
-
-                stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PET_SPELL);
-                stmt->SetData(0, m_charmInfo->GetPetNumber());
-                stmt->SetData(1, itr->first);
-                stmt->SetData(2, itr->second.active);
-                trans->Append(stmt);
-
-                break;
-            case PETSPELL_NEW:
-                stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PET_SPELL);
-                stmt->SetData(0, m_charmInfo->GetPetNumber());
-                stmt->SetData(1, itr->first);
-                stmt->SetData(2, itr->second.active);
-                trans->Append(stmt);
-                break;
-            case PETSPELL_UNCHANGED:
-                continue;
+            m_spells.erase(itr);
+            continue;
         }
+
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PET_SPELL);
+        stmt->SetData(0, m_charmInfo->GetPetNumber());
+        stmt->SetData(1, itr->first);
+        stmt->SetData(2, itr->second.active);
+        trans->Append(stmt);
+
         itr->second.state = PETSPELL_UNCHANGED;
     }
 }
@@ -1647,7 +1603,7 @@ void Pet::_LoadAuras(PreparedQueryResult result, uint32 timediff)
             }
 
             // avoid higher level auras if any, and adjust
-            SpellInfo const* scaledSpellInfo = spellInfo->GetAuraRankForLevel(GetLevel());
+            SpellInfo const* scaledSpellInfo = spellInfo->GetAuraRankForLevel(GetLevelForAuraRank());
             if (scaledSpellInfo != spellInfo)
                 spellInfo = scaledSpellInfo;
 
@@ -1703,7 +1659,7 @@ void Pet::_SaveAuras(CharacterDatabaseTransaction trans)
             continue;
 
         Aura* aura = itr->second;
-        if (aura->GetDuration() < 60 * IN_MILLISECONDS)
+        if (aura->IsExpired() || (!aura->IsPermanent() && aura->GetDuration() < 60 * IN_MILLISECONDS))
             continue;
 
         // dont save infinite negative auras! (lavas, transformations etc)
@@ -1819,7 +1775,7 @@ bool Pet::addSpell(uint32 spellId, ActiveStates active /*= ACT_DECIDE*/, PetSpel
     if (active == ACT_DECIDE)                               // active was not used before, so we save it's autocast/passive state here
     {
         if (spellInfo->IsAutocastable())
-            newspell.active = ACT_DISABLED;
+            newspell.active = ACT_ENABLED;
         else
             newspell.active = ACT_PASSIVE;
     }
@@ -1881,19 +1837,7 @@ bool Pet::addSpell(uint32 spellId, ActiveStates active /*= ACT_DECIDE*/, PetSpel
     if (spellInfo->IsPassive())
         CastSpell(this, spellId, true);
     else
-        m_charmInfo->AddSpellToActionBar(spellInfo);
-
-    // unapply aura stats if dont meet requirements
-    if (Aura* aura = GetAura(spellId))
-    {
-        if (aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTHLESS_35_PERCENT ||
-                aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTH_ABOVE_75_PERCENT ||
-                aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTHLESS_20_PERCENT )
-            if (!HasAuraState((AuraStateType)aura->GetSpellInfo()->CasterAuraState))
-            {
-                aura->HandleAllEffects(aura->GetApplicationOfTarget(GetGUID()), AURA_EFFECT_HANDLE_REAL, false);
-            }
-    }
+        m_charmInfo->AddSpellToActionBar(spellInfo, newspell.active);
 
     ToggleAutocast(spellInfo, (newspell.active == ACT_ENABLED));
 
@@ -2333,6 +2277,7 @@ bool Pet::Create(ObjectGuid::LowType guidlow, Map* map, uint32 phaseMask, uint32
     // Force regen flag for player pets, just like we do for players themselves
     SetUnitFlag2(UNIT_FLAG2_REGENERATE_POWER);
     SetSheath(SHEATH_STATE_MELEE);
+    GetThreatMgr().Initialize();
 
     return true;
 }
@@ -2376,11 +2321,15 @@ void Pet::CastPetAuras(bool current)
 
     for (PetAuraSet::const_iterator itr = owner->m_petAuras.begin(); itr != owner->m_petAuras.end();)
     {
-        PetAura const* pa = *itr;
+        auto const [spellId, effIndex] = *itr;
         ++itr;
 
+        PetAura const* pa = sSpellMgr->GetPetAura(spellId, effIndex);
+        if (!pa)
+            continue;
+
         if (!current && pa->IsRemovedOnChangePet())
-            owner->RemovePetAura(pa);
+            owner->RemovePetAura(spellId, effIndex);
         else
             CastPetAura(pa);
     }
@@ -2418,7 +2367,7 @@ void Pet::SynchronizeLevelWithOwner()
     }
 }
 
-void Pet::SetDisplayId(uint32 modelId, float displayScale /*= 1.f*/)
+void Pet::SetDisplayId(uint32 modelId, std::optional<float> displayScale /*= {}*/)
 {
     Guardian::SetDisplayId(modelId, displayScale);
 
@@ -2439,7 +2388,7 @@ void Pet::CastWhenWillAvailable(uint32 spellid, Unit* spellTarget, ObjectGuid ol
     if (!spellTarget)
         return;
 
-    m_tempspellTarget = spellTarget;
+    m_tempspellTarget = spellTarget->GetGUID();
     m_tempspell = spellid;
     m_tempspellIsPositive = spellIsPositive;
 
@@ -2451,24 +2400,8 @@ void Pet::ClearCastWhenWillAvailable()
 {
     m_tempspellIsPositive = false;
     m_tempspell = 0;
-    m_tempspellTarget = nullptr;
+    m_tempspellTarget = ObjectGuid::Empty;
     m_tempoldTarget = ObjectGuid::Empty;
-}
-
-void Pet::RemoveSpellCooldown(uint32 spell_id, bool update /* = false */)
-{
-    m_CreatureSpellCooldowns.erase(spell_id);
-
-    if (update)
-    {
-        if (Player* playerOwner = GetCharmerOrOwnerPlayerOrPlayerItself())
-        {
-            WorldPacket data(SMSG_CLEAR_COOLDOWN, 4 + 8);
-            data << uint32(spell_id);
-            data << GetGUID();
-            playerOwner->SendDirectMessage(&data);
-        }
-    }
 }
 
 void Pet::FillPetInfo(PetStable::PetInfo* petInfo) const
@@ -2495,55 +2428,13 @@ Player* Pet::GetOwner() const
     return m_owner;
 }
 
-float Pet::GetNativeObjectScale() const
+void Pet::SetActionsDisabled(bool disable)
 {
-    uint8 ctFamily = GetCreatureTemplate()->family;
+    if (_actionsDisabled == disable)
+        return;
 
-    CreatureFamilyEntry const* creatureFamily = sCreatureFamilyStore.LookupEntry(ctFamily);
-    if (creatureFamily && creatureFamily->minScale > 0.0f && getPetType() & HUNTER_PET)
-    {
-        float minScaleLevel = creatureFamily->minScaleLevel;
-        uint8 level = GetLevel();
-
-        float minLevelScaleMod = level >= minScaleLevel ? (level / minScaleLevel) : 0.0f;
-        float maxScaleMod = creatureFamily->maxScaleLevel - minScaleLevel;
-
-        if (minLevelScaleMod > maxScaleMod)
-            minLevelScaleMod = maxScaleMod;
-
-        float scaleMod = creatureFamily->maxScaleLevel != minScaleLevel ? minLevelScaleMod / maxScaleMod : 0.f;
-
-        float maxScale = creatureFamily->maxScale;
-
-        // override maxScale
-        switch (ctFamily)
-        {
-            case CREATURE_FAMILY_CHIMAERA:
-            case CREATURE_FAMILY_CORE_HOUND:
-            case CREATURE_FAMILY_CRAB:
-            case CREATURE_FAMILY_DEVILSAUR:
-            case CREATURE_FAMILY_NETHER_RAY:
-            case CREATURE_FAMILY_RHINO:
-            case CREATURE_FAMILY_SPIDER:
-            case CREATURE_FAMILY_TURTLE:
-            case CREATURE_FAMILY_WARP_STALKER:
-            case CREATURE_FAMILY_WASP:
-            case CREATURE_FAMILY_WIND_SERPENT:
-                maxScale = 1.0f;
-                break;
-            default:
-                break;
-        }
-
-        float scale = (maxScale - creatureFamily->minScale) * scaleMod + creatureFamily->minScale;
-
-        scale = std::min(scale, maxScale);
-
-        return scale;
-    }
-
-    // take value for non-hunter pets from DB
-    return Guardian::GetNativeObjectScale();
+    _actionsDisabled = disable;
+    m_owner->SendPetMode(this);
 }
 
 std::string Pet::GenerateActionBarData() const
@@ -2567,4 +2458,127 @@ std::string Pet::GetDebugInfo() const
         << "PetType: " << std::to_string(getPetType()) << " "
         << "PetNumber: " << m_charmInfo->GetPetNumber();
     return sstr.str();
+}
+
+void PetAutocastPreferences::Load(PreparedQueryResult result)
+{
+    _states.clear();
+
+    if (!result)
+        return;
+
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 entry = fields[0].Get<uint32>();
+        uint32 spell = fields[1].Get<uint32>();
+        bool autocast = fields[2].Get<uint8>() != 0;
+
+        _states.push_back({ entry, spell, autocast });
+    } while (result->NextRow());
+}
+
+void PetAutocastPreferences::Set(ObjectGuid::LowType ownerGuid, uint32 entry, uint32 spell, bool autocast)
+{
+    auto it = std::find_if(_states.begin(), _states.end(), [entry, spell](PetAutocastState const& state)
+    {
+        return state.Entry == entry && state.Spell == spell;
+    });
+
+    if (it == _states.end())
+        _states.push_back({ entry, spell, autocast });
+    else if (it->Autocast == autocast)
+        return;                                             // already stored, so spare the write
+    else
+        it->Autocast = autocast;
+
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_PET_AUTOCAST);
+    stmt->SetData(0, ownerGuid);
+    stmt->SetData(1, entry);
+    stmt->SetData(2, spell);
+    stmt->SetData(3, uint8(autocast ? 1 : 0));
+    CharacterDatabase.Execute(stmt);
+}
+
+bool SummonSavesPetAutocast(Unit const* summon)
+{
+    // a guardian keeps the SummonProperties row it was created with
+    if (TempSummon const* tempSummon = summon->ToTempSummon())
+        if (tempSummon->m_Properties)
+            return (tempSummon->m_Properties->Flags & SUMMON_PROP_FLAG_SAVE_PET_AUTOCAST) != 0;
+
+    // a Pet is built with no properties: fall back to the summon spell it records
+    SpellInfo const* summonSpell = sSpellMgr->GetSpellInfo(summon->GetUInt32Value(UNIT_CREATED_BY_SPELL));
+    if (!summonSpell)
+        return false;
+
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        SpellEffectInfo const& effect = summonSpell->Effects[i];
+        if (!effect.IsEffect(SPELL_EFFECT_SUMMON) && !effect.IsEffect(SPELL_EFFECT_SUMMON_PET))
+            continue;
+
+        SummonPropertiesEntry const* properties = sSummonPropertiesStore.LookupEntry(uint32(effect.MiscValueB));
+        if (properties && (properties->Flags & SUMMON_PROP_FLAG_SAVE_PET_AUTOCAST))
+            return true;
+    }
+
+    return false;
+}
+
+void ApplySavedPetAutocast(Player* owner, Unit* summon)
+{
+    if (!owner || !summon || !SummonSavesPetAutocast(summon))
+        return;
+
+    std::vector<PetAutocastState> const& states = owner->GetPetAutocastPreferences().GetStates();
+    CharmInfo* charmInfo = summon->GetCharmInfo();
+    if (states.empty() || !charmInfo)
+        return;
+
+    for (PetAutocastState const& state : states)
+    {
+        if (state.Entry != summon->GetEntry())
+            continue;
+
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(state.Spell);
+        if (!spellInfo)
+            continue;
+
+        if (Pet* pet = summon->ToPet())
+            pet->ToggleAutocast(spellInfo, state.Autocast);                 // keeps m_autospells and m_spells in sync
+        else
+            charmInfo->ToggleCreatureAutocast(spellInfo, state.Autocast);   // drives the guardian's autocast
+
+        charmInfo->SetSpellAutocast(spellInfo, state.Autocast);             // the action bar the client displays
+    }
+}
+
+void SavePetAutocast(Player* owner, Unit* summon)
+{
+    if (!owner || !summon || !SummonSavesPetAutocast(summon))
+        return;
+
+    // a Pet keeps its state in pet_spell.active, which its own row already saves
+    if (summon->ToPet())
+        return;
+
+    CharmInfo* charmInfo = summon->GetCharmInfo();
+    if (!charmInfo)
+        return;
+
+    for (uint8 i = 0; i < MAX_SPELL_CHARM; ++i)
+    {
+        CharmSpellInfo const* charmSpell = charmInfo->GetCharmSpell(i);
+        uint32 spellId = charmSpell->GetAction();
+        if (!spellId)
+            continue;
+
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
+        if (!spellInfo || !spellInfo->IsAutocastable())
+            continue;
+
+        owner->GetPetAutocastPreferences().Set(owner->GetGUID().GetCounter(), summon->GetEntry(), spellId,
+                                               charmSpell->GetType() == ACT_ENABLED);
+    }
 }

@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,7 +18,9 @@
 #include "MapUpdater.h"
 #include "DatabaseEnv.h"
 #include "LFGMgr.h"
+#include "Log.h"
 #include "Map.h"
+#include "MapMgr.h"
 #include "Metric.h"
 
 class UpdateRequest
@@ -30,44 +32,7 @@ public:
     virtual void call() = 0;
 };
 
-class MapUpdateRequest : public UpdateRequest
-{
-public:
-    MapUpdateRequest(Map& m, MapUpdater& u, uint32 d, uint32 sd)
-        : m_map(m), m_updater(u), m_diff(d), s_diff(sd)
-    {
-    }
-
-    void call() override
-    {
-        METRIC_TIMER("map_update_time_diff", METRIC_TAG("map_id", std::to_string(m_map.GetId())));
-        m_map.Update(m_diff, s_diff);
-        m_updater.update_finished();
-    }
-
-private:
-    Map& m_map;
-    MapUpdater& m_updater;
-    uint32 m_diff;
-    uint32 s_diff;
-};
-
-class LFGUpdateRequest : public UpdateRequest
-{
-public:
-    LFGUpdateRequest(MapUpdater& u, uint32 d) : m_updater(u), m_diff(d) {}
-
-    void call() override
-    {
-        sLFGMgr->Update(m_diff, 1);
-        m_updater.update_finished();
-    }
-private:
-    MapUpdater& m_updater;
-    uint32 m_diff;
-};
-
-MapUpdater::MapUpdater(): pending_requests(0)
+MapUpdater::MapUpdater() : pending_requests(0), _cancelationToken(false)
 {
 }
 
@@ -82,12 +47,14 @@ void MapUpdater::activate(std::size_t num_threads)
 
 void MapUpdater::deactivate()
 {
-    _cancelationToken = true;
-
+    // Drain in-flight tasks before cancelling workers so wait() cannot deadlock
     wait();
 
-    _queue.Cancel();
+    _cancelationToken = true;
 
+    _queue.Cancel();  // Cancel the queue to prevent further task processing
+
+    // Join all worker threads
     for (auto& thread : _workerThreads)
     {
         if (thread.joinable())
@@ -99,44 +66,74 @@ void MapUpdater::deactivate()
 
 void MapUpdater::wait()
 {
-    std::unique_lock<std::mutex> guard(_lock);
+    std::unique_lock<std::mutex> guard(_lock);  // Guard lock for safe waiting
 
-    while (pending_requests > 0)
-        _condition.wait(guard);
+    // Wait until there are no pending requests
+    _condition.wait(guard, [this] {
+        return pending_requests.load(std::memory_order_acquire) == 0;
+    });
+}
 
-    guard.unlock();
+void MapUpdater::schedule_task(UpdateRequest* request)
+{
+    if (!request)
+        return;
+
+    Task task;
+    task.type = TaskType::CustomRequest;
+    task.request = request;
+
+    pending_requests.fetch_add(1, std::memory_order_release);
+    _queue.Push(task);
 }
 
 void MapUpdater::schedule_update(Map& map, uint32 diff, uint32 s_diff)
 {
-    std::lock_guard<std::mutex> guard(_lock);
+    Task task;
+    task.type = TaskType::MapUpdate;
+    task.map = &map;
+    task.diff = diff;
+    task.sDiff = s_diff;
 
-    ++pending_requests;
+    pending_requests.fetch_add(1, std::memory_order_release);
+    _queue.Push(task);
+}
 
-    _queue.Push(new MapUpdateRequest(map, *this, diff, s_diff));
+void MapUpdater::schedule_map_preload(uint32 mapid)
+{
+    Task task;
+    task.type = TaskType::MapPreload;
+    task.mapId = mapid;
+
+    pending_requests.fetch_add(1, std::memory_order_release);
+    _queue.Push(task);
 }
 
 void MapUpdater::schedule_lfg_update(uint32 diff)
 {
-    std::lock_guard<std::mutex> guard(_lock);
+    Task task;
+    task.type = TaskType::LFGUpdate;
+    task.diff = diff;
 
-    ++pending_requests;
-
-    _queue.Push(new LFGUpdateRequest(*this, diff));
+    pending_requests.fetch_add(1, std::memory_order_release);
+    _queue.Push(task);
 }
 
 bool MapUpdater::activated()
 {
-    return _workerThreads.size() > 0;
+    return !_workerThreads.empty();
 }
 
 void MapUpdater::update_finished()
 {
-    std::lock_guard<std::mutex> lock(_lock);
-
-    --pending_requests;
-
-    _condition.notify_all();
+    // Release, so the acquire load in wait() synchronizes with every worker's decrement and sees
+    // the map updates they made: the decrements are RMWs, so they all extend one release sequence.
+    if (pending_requests.fetch_sub(1, std::memory_order_release) == 1)
+    {
+        // Only notify when pending_requests becomes 0 (i.e., all tasks are finished)
+        std::lock_guard<std::mutex> lock(_lock);  // Lock only for condition variable notification
+        _condition.notify_all();  // Notify waiting threads that all requests are complete
+    }
 }
 
 void MapUpdater::WorkerThread()
@@ -145,16 +142,53 @@ void MapUpdater::WorkerThread()
     CharacterDatabase.WarnAboutSyncQueries(true);
     WorldDatabase.WarnAboutSyncQueries(true);
 
-    while (1)
+    while (!_cancelationToken)
     {
-        UpdateRequest* request = nullptr;
+        Task task;
+        _queue.WaitAndPop(task);
 
-        _queue.WaitAndPop(request);
-        if (_cancelationToken)
-            return;
+        if (_cancelationToken || task.type == TaskType::None)
+        {
+            if (task.type == TaskType::CustomRequest)
+                delete task.request;
 
-        request->call();
+            break;
+        }
 
-        delete request;
+        switch (task.type)
+        {
+            case TaskType::None:
+                break;
+            case TaskType::MapUpdate:
+            {
+                METRIC_TIMER("map_update_time_diff", METRIC_TAG("map_id", std::to_string(task.map->GetId())));
+                task.map->Update(task.diff, task.sDiff);
+                update_finished();
+                break;
+            }
+            case TaskType::MapPreload:
+            {
+                Map* map = sMapMgr->CreateBaseMap(task.mapId);
+                LOG_INFO("server.loading", ">> Loading All Grids For Map {} ({})", map->GetId(), map->GetMapName());
+                map->LoadAllGrids();
+                update_finished();
+                break;
+            }
+            case TaskType::LFGUpdate:
+            {
+                sLFGMgr->Update(task.diff, 1);
+                update_finished();
+                break;
+            }
+            case TaskType::CustomRequest:
+            {
+                if (task.request)
+                {
+                    task.request->call();
+                    delete task.request;
+                }
+                break;
+            }
+        }
     }
 }

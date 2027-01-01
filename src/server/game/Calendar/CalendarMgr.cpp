@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -16,14 +16,59 @@
  */
 
 #include "CalendarMgr.h"
+#include "CharacterCache.h"
 #include "GameTime.h"
+#include "Guild.h"
 #include "GuildMgr.h"
 #include "Log.h"
+#include "Mail.h"
 #include "ObjectAccessor.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "QueryResult.h"
+#include "SocialMgr.h"
 #include <unordered_map>
+
+namespace
+{
+uint32 GetInviteeGuildId(ObjectGuid invitee)
+{
+    if (Player const* player = ObjectAccessor::FindConnectedPlayer(invitee))
+        return player->GetGuildId();
+
+    return sCharacterCache->GetCharacterGuildIdByGuid(invitee);
+}
+
+bool IsEventGuildMember(CalendarEvent const& calendarEvent, uint32 guildId)
+{
+    return calendarEvent.IsGuildEvent() && calendarEvent.GetGuildId() != 0 &&
+        calendarEvent.GetGuildId() == guildId;
+}
+
+bool IsEventGuildMember(CalendarEvent const& calendarEvent, ObjectGuid guid)
+{
+    return IsEventGuildMember(calendarEvent, GetInviteeGuildId(guid));
+}
+
+void SendPacketToEventRelativesExcept(WorldPacket& packet, CalendarEvent const& calendarEvent,
+    CalendarInviteStore const& invites, Player* except)
+{
+    if (calendarEvent.IsGuildEvent() || calendarEvent.IsGuildAnnouncement())
+        if (Guild* guild = sGuildMgr->GetGuildById(calendarEvent.GetGuildId()))
+        {
+            auto sendToMember = [&packet](Player* member)
+            {
+                member->SendDirectMessage(&packet);
+            };
+            guild->BroadcastWorker(sendToMember, except);
+        }
+
+    for (CalendarInvite const* inv : invites)
+        if (Player* recipient = ObjectAccessor::FindConnectedPlayer(inv->GetInviteeGUID()))
+            if (recipient != except && !IsEventGuildMember(calendarEvent, recipient->GetGuildId()))
+                recipient->SendDirectMessage(&packet);
+}
+} // namespace
 
 CalendarInvite::CalendarInvite() : _inviteId(1), _eventId(0), _statusTime(GameTime::GetGameTime().count()),
 _status(CALENDAR_STATUS_INVITED), _rank(CALENDAR_RANK_PLAYER), _text("") { }
@@ -132,10 +177,17 @@ void CalendarMgr::LoadFromDB()
             _freeInviteIds.push_back(i);
 }
 
-void CalendarMgr::AddEvent(CalendarEvent* calendarEvent, CalendarSendEventType sendType)
+bool CalendarMgr::IsGuildSignup(CalendarEvent const& calendarEvent, CalendarInvite const& invite)
+{
+    return invite.GetSenderGUID() == invite.GetInviteeGUID() &&
+        IsEventGuildMember(calendarEvent, invite.GetInviteeGUID());
+}
+
+void CalendarMgr::AddEvent(CalendarEvent* calendarEvent, CalendarSendEventType sendType,
+    CharacterDatabaseTransaction trans)
 {
     _events.insert(calendarEvent);
-    UpdateEvent(calendarEvent);
+    UpdateEvent(calendarEvent, trans);
     SendCalendarEvent(calendarEvent->GetCreatorGUID(), *calendarEvent, sendType);
 }
 
@@ -144,7 +196,10 @@ void CalendarMgr::AddInvite(CalendarEvent* calendarEvent, CalendarInvite* invite
     if (!calendarEvent->IsGuildAnnouncement())
         SendCalendarEventInvite(*invite);
 
-    if (!calendarEvent->IsGuildEvent() || invite->GetInviteeGUID() == calendarEvent->GetCreatorGUID())
+    bool isNonGuildInvitee = calendarEvent->IsGuildEvent() &&
+        !IsEventGuildMember(*calendarEvent, invite->GetInviteeGUID());
+    if (!calendarEvent->IsGuildEvent() || invite->GetInviteeGUID() == calendarEvent->GetCreatorGUID() ||
+        isNonGuildInvitee)
         SendCalendarEventInviteAlert(*calendarEvent, *invite);
 
     if (!calendarEvent->IsGuildAnnouncement())
@@ -154,25 +209,26 @@ void CalendarMgr::AddInvite(CalendarEvent* calendarEvent, CalendarInvite* invite
     }
 }
 
-void CalendarMgr::RemoveEvent(uint64 eventId, ObjectGuid remover)
+CalendarEventStore::iterator CalendarMgr::RemoveEvent(uint64 eventId, ObjectGuid remover)
 {
-    CalendarEvent* calendarEvent = GetEvent(eventId);
+    CalendarEventStore::iterator current;
+    CalendarEvent* calendarEvent = GetEvent(eventId, &current);
 
     if (!calendarEvent)
     {
         SendCalendarCommandResult(remover, CALENDAR_ERROR_EVENT_INVALID);
-        return;
+        return _events.end();
     }
 
-    RemoveEvent(calendarEvent, remover);
+    CalendarEventStore::const_iterator constItr(current);
+    return RemoveEvent(calendarEvent, remover, &constItr);
 }
 
-void CalendarMgr::RemoveEvent(CalendarEvent* calendarEvent, ObjectGuid remover)
-{
+CalendarEventStore::iterator CalendarMgr::RemoveEvent(CalendarEvent* calendarEvent, ObjectGuid remover, CalendarEventStore::const_iterator* currIt) {
     if (!calendarEvent)
     {
         SendCalendarCommandResult(remover, CALENDAR_ERROR_EVENT_INVALID);
-        return;
+        return _events.end();
     }
 
     SendCalendarEventRemovedAlert(*calendarEvent);
@@ -204,12 +260,23 @@ void CalendarMgr::RemoveEvent(CalendarEvent* calendarEvent, ObjectGuid remover)
     trans->Append(stmt);
     CharacterDatabase.CommitTransaction(trans);
 
-    _events.erase(calendarEvent);
+    if (currIt)
+    {
+        delete calendarEvent;
+        return _events.erase(*currIt);
+    }
+
+    if (auto it = _events.find(calendarEvent); it != _events.end())
+    {
+        delete calendarEvent;
+        return _events.erase(it);
+    }
+
     delete calendarEvent;
-    return;
+    return _events.end();
 }
 
-void CalendarMgr::RemoveInvite(uint64 inviteId, uint64 eventId, ObjectGuid /*remover*/)
+void CalendarMgr::RemoveInvite(uint64 inviteId, uint64 eventId, ObjectGuid remover)
 {
     CalendarEvent* calendarEvent = GetEvent(eventId);
 
@@ -230,10 +297,13 @@ void CalendarMgr::RemoveInvite(uint64 inviteId, uint64 eventId, ObjectGuid /*rem
     trans->Append(stmt);
     CharacterDatabase.CommitTransaction(trans);
 
-    if (!calendarEvent->IsGuildEvent())
+    if (!IsEventGuildMember(*calendarEvent, (*itr)->GetInviteeGUID()))
         SendCalendarEventInviteRemoveAlert((*itr)->GetInviteeGUID(), *calendarEvent, CALENDAR_STATUS_REMOVED);
 
     SendCalendarEventInviteRemove(*calendarEvent, **itr, calendarEvent->GetFlags());
+
+    if (remover)
+        SendCalendarClearPendingAction(remover);
 
     // we need to find out how to use CALENDAR_INVITE_REMOVED_MAIL_SUBJECT to force client to display different mail
     //if ((*itr)->GetInviteeGUID() != remover)
@@ -244,7 +314,7 @@ void CalendarMgr::RemoveInvite(uint64 inviteId, uint64 eventId, ObjectGuid /*rem
     _invites[eventId].erase(itr);
 }
 
-void CalendarMgr::UpdateEvent(CalendarEvent* calendarEvent)
+void CalendarMgr::UpdateEvent(CalendarEvent* calendarEvent, CharacterDatabaseTransaction trans)
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CALENDAR_EVENT);
     stmt->SetData(0, calendarEvent->GetEventId());
@@ -256,7 +326,7 @@ void CalendarMgr::UpdateEvent(CalendarEvent* calendarEvent)
     stmt->SetData(6, uint32(calendarEvent->GetEventTime()));
     stmt->SetData(7, calendarEvent->GetFlags());
     stmt->SetData(8, (int64)calendarEvent->GetTimeZoneTime()); // correct?
-    CharacterDatabase.Execute(stmt);
+    CharacterDatabase.ExecuteOrAppend(trans, stmt);
 }
 
 void CalendarMgr::UpdateInvite(CalendarInvite* invite, CharacterDatabaseTransaction trans)
@@ -277,13 +347,12 @@ void CalendarMgr::RemoveAllPlayerEventsAndInvites(ObjectGuid guid)
 {
     for (CalendarEventStore::const_iterator itr = _events.begin(); itr != _events.end();)
     {
-        CalendarEvent* event = *itr;
-        ++itr;
-        if (event->GetCreatorGUID() == guid)
+        if (CalendarEvent* event = *itr; event->GetCreatorGUID() == guid)
         {
-            RemoveEvent(event, ObjectGuid::Empty);
+            itr = RemoveEvent(event, ObjectGuid::Empty, &itr);
             continue;
         }
+        ++itr;
     }
 
     CalendarInviteStore playerInvites = GetPlayerInvites(guid);
@@ -293,24 +362,109 @@ void CalendarMgr::RemoveAllPlayerEventsAndInvites(ObjectGuid guid)
 
 void CalendarMgr::RemovePlayerGuildEventsAndSignups(ObjectGuid guid, uint32 guildId)
 {
-    for (CalendarEventStore::const_iterator itr = _events.begin(); itr != _events.end(); ++itr)
+    for (CalendarEventStore::const_iterator itr = _events.begin(); itr != _events.end();)
+    {
         if ((*itr)->GetCreatorGUID() == guid && ((*itr)->IsGuildEvent() || (*itr)->IsGuildAnnouncement()))
-            RemoveEvent((*itr)->GetEventId(), guid);
+        {
+            itr = RemoveEvent((*itr)->GetEventId(), guid);
+            continue;
+        }
+        ++itr;
+    }
 
     CalendarInviteStore playerInvites = GetPlayerInvites(guid);
     for (CalendarInviteStore::const_iterator itr = playerInvites.begin(); itr != playerInvites.end(); ++itr)
-        if (CalendarEvent* calendarEvent = GetEvent((*itr)->GetEventId()))
+        if (CalendarEvent* calendarEvent = GetEvent((*itr)->GetEventId(), nullptr))
             if (calendarEvent->IsGuildEvent() && calendarEvent->GetGuildId() == guildId)
                 RemoveInvite((*itr)->GetInviteId(), (*itr)->GetEventId(), guid);
 }
 
-CalendarEvent* CalendarMgr::GetEvent(uint64 eventId)
+CalendarEvent* CalendarMgr::GetEvent(uint64 eventId, CalendarEventStore::iterator* it)
 {
     for (CalendarEventStore::iterator itr = _events.begin(); itr != _events.end(); ++itr)
         if ((*itr)->GetEventId() == eventId)
+        {
+            if (it)
+                *it = itr;
+
             return *itr;
+        }
 
     return nullptr;
+}
+
+bool CalendarMgr::HasGuildEventRight(uint32 guildId, Player const* player) const
+{
+    if (!player || !guildId || player->GetGuildId() != guildId)
+        return false;
+
+    if (Guild const* guild = sGuildMgr->GetGuildById(guildId))
+        if (Guild::Member const* member = guild->GetMember(player->GetGUID()))
+            return member->IsRank(GR_GUILDMASTER) ||
+                (guild->GetRankRights(member->GetRankId()) & GR_RIGHT_CREATE_GUILD_EVENT) != 0;
+
+    return false;
+}
+
+bool CalendarMgr::CanEditEvent(CalendarEvent const& calendarEvent, Player const* player) const
+{
+    if (!player)
+        return false;
+
+    ObjectGuid guid = player->GetGUID();
+    if (calendarEvent.IsGuildAnnouncement() || calendarEvent.IsGuildEvent())
+    {
+        uint32 guildId = calendarEvent.GetGuildId();
+        if (!guildId || player->GetGuildId() != guildId)
+            return false;
+
+        if (HasGuildEventRight(guildId, player))
+            return true;
+
+        if (calendarEvent.IsGuildAnnouncement())
+            return false;
+    }
+
+    if (calendarEvent.GetCreatorGUID() == guid)
+        return true;
+
+    if (auto itr = _invites.find(calendarEvent.GetEventId()); itr != _invites.end())
+    {
+        for (CalendarInvite const* invite : itr->second)
+        {
+            if (invite->GetInviteeGUID() == guid)
+            {
+                CalendarModerationRank rank = invite->GetRank();
+                if (rank == CALENDAR_RANK_MODERATOR || rank == CALENDAR_RANK_OWNER)
+                    return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool CalendarMgr::CanViewEvent(CalendarEvent const& calendarEvent, Player const* player) const
+{
+    if (!player)
+        return false;
+
+    ObjectGuid guid = player->GetGUID();
+    if (calendarEvent.IsGuildAnnouncement())
+        return calendarEvent.GetGuildId() && player->GetGuildId() == calendarEvent.GetGuildId();
+
+    if (calendarEvent.IsGuildEvent())
+    {
+        if (calendarEvent.GetGuildId() && player->GetGuildId() == calendarEvent.GetGuildId())
+            return true;
+
+        return GetEventInviteForPlayer(calendarEvent.GetEventId(), guid) != nullptr;
+    }
+
+    if (calendarEvent.GetCreatorGUID() == guid)
+        return true;
+
+    return GetEventInviteForPlayer(calendarEvent.GetEventId(), guid) != nullptr;
 }
 
 CalendarInvite* CalendarMgr::GetInvite(uint64 inviteId) const
@@ -321,6 +475,26 @@ CalendarInvite* CalendarMgr::GetInvite(uint64 inviteId) const
                 return *itr2;
 
     LOG_DEBUG("entities.unit", "CalendarMgr::GetInvite: [{}] not found!", inviteId);
+    return nullptr;
+}
+
+CalendarInvite* CalendarMgr::GetEventInvite(uint64 eventId, uint64 inviteId) const
+{
+    if (auto itr = _invites.find(eventId); itr != _invites.end())
+        for (CalendarInvite* invite : itr->second)
+            if (invite->GetInviteId() == inviteId && invite->GetEventId() == eventId)
+                return invite;
+
+    return nullptr;
+}
+
+CalendarInvite* CalendarMgr::GetEventInviteForPlayer(uint64 eventId, ObjectGuid inviteeGuid) const
+{
+    if (auto itr = _invites.find(eventId); itr != _invites.end())
+        for (CalendarInvite* invite : itr->second)
+            if (invite->GetInviteeGUID() == inviteeGuid)
+                return invite;
+
     return nullptr;
 }
 
@@ -366,10 +540,12 @@ void CalendarMgr::DeleteOldEvents()
 
     for (CalendarEventStore::const_iterator itr = _events.begin(); itr != _events.end();)
     {
-        CalendarEvent* event = *itr;
+        if (CalendarEvent* event = *itr; event->GetEventTime() < oldEventsTime)
+        {
+            itr = RemoveEvent(event, ObjectGuid::Empty, &itr);
+            continue;
+        }
         ++itr;
-        if (event->GetEventTime() < oldEventsTime)
-            RemoveEvent(event, ObjectGuid::Empty);
     }
 }
 
@@ -437,20 +613,25 @@ CalendarInviteStore CalendarMgr::GetPlayerInvites(ObjectGuid guid)
 uint32 CalendarMgr::GetPlayerNumPending(ObjectGuid guid)
 {
     CalendarInviteStore const& invites = GetPlayerInvites(guid);
+    time_t now = GameTime::GetGameTime().count();
+    Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+    PlayerSocial const* social = player ? player->GetSocial() : nullptr;
 
+    // Only unanswered invites to upcoming, unlocked events from non-ignored senders still need a response
     uint32 pendingNum = 0;
-    for (CalendarInviteStore::const_iterator itr = invites.begin(); itr != invites.end(); ++itr)
+    for (CalendarInvite const* invite : invites)
     {
-        switch ((*itr)->GetStatus())
-        {
-            case CALENDAR_STATUS_INVITED:
-            case CALENDAR_STATUS_TENTATIVE:
-            case CALENDAR_STATUS_NOT_SIGNED_UP:
-                ++pendingNum;
-                break;
-            default:
-                break;
-        }
+        if (invite->GetStatus() != CALENDAR_STATUS_INVITED)
+            continue;
+
+        if (social && social->HasIgnore(invite->GetSenderGUID()))
+            continue;
+
+        CalendarEvent const* event = GetEvent(invite->GetEventId());
+        if (!event || event->GetEventTime() <= now || (event->GetFlags() & CALENDAR_FLAG_INVITES_LOCKED))
+            continue;
+
+        ++pendingNum;
     }
 
     return pendingNum;
@@ -459,7 +640,7 @@ uint32 CalendarMgr::GetPlayerNumPending(ObjectGuid guid)
 std::string CalendarEvent::BuildCalendarMailSubject(ObjectGuid remover) const
 {
     std::ostringstream strm;
-    strm << remover.ToString() << ':' << _title;
+    strm << remover.GetRawValue() << ':' << _title;
     return strm.str();
 }
 
@@ -480,34 +661,54 @@ void CalendarMgr::SendCalendarEventInvite(CalendarInvite const& invite)
 {
     CalendarEvent* calendarEvent = GetEvent(invite.GetEventId());
     time_t statusTime = invite.GetStatusTime();
-    bool hasStatusTime = statusTime != 946684800;   // 01/01/2000 00:00:00
 
     ObjectGuid invitee = invite.GetInviteeGUID();
     Player* player = ObjectAccessor::FindConnectedPlayer(invitee);
 
     uint8 level = player ? player->GetLevel() : sCharacterCache->GetCharacterLevelByGuid(invitee);
 
-    WorldPacket data(SMSG_CALENDAR_EVENT_INVITE, 8 + 8 + 8 + 1 + 1 + 1 + (statusTime ? 4 : 0) + 1);
-    data << invitee.WriteAsPacked();
-    data << uint64(invite.GetEventId());
-    data << uint64(invite.GetInviteId());
-    data << uint8(level);
-    data << uint8(invite.GetStatus());
-    data << uint8(hasStatusTime);
-    if (hasStatusTime)
-        data.AppendPackedTime(statusTime);
-    data << uint8(invite.GetSenderGUID() != invite.GetInviteeGUID()); // false only if the invite is sign-up
+    auto buildPacket = [&](bool isSignup, bool clearPending) -> WorldPacket
+    {
+        WorldPacket data(SMSG_CALENDAR_EVENT_INVITE, 8 + 8 + 8 + 1 + 1 + 1 + (isSignup ? 4 : 0) + 1);
+        data << invitee.WriteAsPacked();
+        data << uint64(invite.GetEventId());
+        data << uint64(invite.GetInviteId());
+        data << uint8(level);
+        data << uint8(invite.GetStatus());
+        data << uint8(isSignup);
+        if (isSignup)
+            data.AppendPackedTime(statusTime);
+
+        data << uint8(clearPending);
+        return data;
+    };
 
     if (!calendarEvent) // Pre-invite
     {
-        if (Player* player = ObjectAccessor::FindConnectedPlayer(invite.GetSenderGUID()))
-            player->SendDirectMessage(&data);
+        if (invite.GetEventId() == 0)
+            if (Player* sender = ObjectAccessor::FindConnectedPlayer(invite.GetSenderGUID()))
+            {
+                WorldPacket data = buildPacket(false, true);
+                sender->SendDirectMessage(&data);
+            }
+
+        return;
     }
-    else
+
+    if (calendarEvent->GetCreatorGUID() == invitee)
+        return;
+
+    bool isGuildSignup = IsGuildSignup(*calendarEvent, invite);
+    Player* specialPlayer = isGuildSignup ? player : ObjectAccessor::FindConnectedPlayer(invite.GetSenderGUID());
+    if (specialPlayer)
     {
-        if (calendarEvent->GetCreatorGUID() != invite.GetInviteeGUID()) // correct?
-            SendPacketToAllEventRelatives(data, *calendarEvent);
+        // The client updates local sign-up state when inviteType is 1, so only the signing-up player gets it
+        WorldPacket specialData = buildPacket(isGuildSignup, !isGuildSignup);
+        specialPlayer->SendDirectMessage(&specialData);
     }
+
+    WorldPacket otherData = buildPacket(false, false);
+    SendPacketToEventRelativesExcept(otherData, *calendarEvent, _invites[calendarEvent->GetEventId()], specialPlayer);
 }
 
 void CalendarMgr::SendCalendarEventUpdateAlert(CalendarEvent const& calendarEvent, time_t oldEventTime)
@@ -556,13 +757,30 @@ void CalendarMgr::SendCalendarEventRemovedAlert(CalendarEvent const& calendarEve
 
 void CalendarMgr::SendCalendarEventInviteRemove(CalendarEvent const& calendarEvent, CalendarInvite const& invite, uint32 flags)
 {
-    WorldPacket data(SMSG_CALENDAR_EVENT_INVITE_REMOVED, 8 + 4 + 4 + 1);
-    data<< invite.GetInviteeGUID().WriteAsPacked();
-    data << uint64(invite.GetEventId());
-    data << uint32(flags);
-    data << uint8(1); // FIXME
+    auto buildPacket = [&](uint32 packetFlags) -> WorldPacket
+    {
+        WorldPacket data(SMSG_CALENDAR_EVENT_INVITE_REMOVED, 8 + 8 + 4 + 1);
+        data << invite.GetInviteeGUID().WriteAsPacked();
+        data << uint64(invite.GetEventId());
+        data << uint32(packetFlags);
+        data << uint8(0);
+        return data;
+    };
 
-    SendPacketToAllEventRelatives(data, calendarEvent);
+    Player* removedPlayer = nullptr;
+    if (Player* invitee = ObjectAccessor::FindConnectedPlayer(invite.GetInviteeGUID()))
+        if (IsEventGuildMember(calendarEvent, invitee->GetGuildId()))
+            removedPlayer = invitee;
+
+    if (removedPlayer)
+    {
+        // The client resets local sign-up state on CALENDAR_FLAG_GUILD_EVENT, so only the removed member gets it
+        WorldPacket removedData = buildPacket(flags);
+        removedPlayer->SendDirectMessage(&removedData);
+    }
+
+    WorldPacket otherData = buildPacket(flags & ~CALENDAR_FLAG_GUILD_EVENT);
+    SendPacketToEventRelativesExcept(otherData, calendarEvent, _invites[calendarEvent.GetEventId()], removedPlayer);
 }
 
 void CalendarMgr::SendCalendarEventModeratorStatusAlert(CalendarEvent const& calendarEvent, CalendarInvite const& invite)
@@ -578,26 +796,62 @@ void CalendarMgr::SendCalendarEventModeratorStatusAlert(CalendarEvent const& cal
 
 void CalendarMgr::SendCalendarEventInviteAlert(CalendarEvent const& calendarEvent, CalendarInvite const& invite)
 {
-    WorldPacket data(SMSG_CALENDAR_EVENT_INVITE_ALERT);
-    data << uint64(calendarEvent.GetEventId());
-    data << calendarEvent.GetTitle();
-    data.AppendPackedTime(calendarEvent.GetEventTime());
-    data << uint32(calendarEvent.GetFlags());
-    data << uint32(calendarEvent.GetType());
-    data << int32(calendarEvent.GetDungeonId());
-    data << uint64(invite.GetInviteId());
-    data << uint8(invite.GetStatus());
-    data << uint8(invite.GetRank());
-    data << calendarEvent.GetCreatorGUID().WriteAsPacked();
-    data << invite.GetSenderGUID().WriteAsPacked();
-
-    if (calendarEvent.IsGuildEvent() || calendarEvent.IsGuildAnnouncement())
+    auto buildAlert = [&](uint64 inviteId, CalendarInviteStatus status, CalendarModerationRank rank,
+        ObjectGuid sender) -> WorldPacket
     {
+        WorldPacket data(SMSG_CALENDAR_EVENT_INVITE_ALERT);
+        data << uint64(calendarEvent.GetEventId());
+        data << calendarEvent.GetTitle();
+        data.AppendPackedTime(calendarEvent.GetEventTime());
+        data << uint32(calendarEvent.GetFlags());
+        data << uint32(calendarEvent.GetType());
+        data << int32(calendarEvent.GetDungeonId());
+        data << uint64(inviteId);
+        data << uint8(status);
+        data << uint8(rank);
+        data << calendarEvent.GetCreatorGUID().WriteAsPacked();
+        data << sender.WriteAsPacked();
+        return data;
+    };
+
+    if (calendarEvent.IsGuildAnnouncement())
+    {
+        WorldPacket data = buildAlert(invite.GetInviteId(), invite.GetStatus(), invite.GetRank(),
+            invite.GetSenderGUID());
         if (Guild* guild = sGuildMgr->GetGuildById(calendarEvent.GetGuildId()))
             guild->BroadcastPacket(&data);
     }
+    else if (IsEventGuildMember(calendarEvent, invite.GetInviteeGUID()) &&
+        invite.GetInviteeGUID() == calendarEvent.GetCreatorGUID())
+    {
+        if (Guild* guild = sGuildMgr->GetGuildById(calendarEvent.GetGuildId()))
+        {
+            // Members with an invite on the event get their own invite; unsigned members start Not Signed Up
+            WorldPacket unsignedData = buildAlert(0, CALENDAR_STATUS_NOT_SIGNED_UP, CALENDAR_RANK_PLAYER,
+                invite.GetSenderGUID());
+            auto sendToMember = [&](Player* member)
+            {
+                CalendarInvite const* memberInvite = member->GetGUID() == invite.GetInviteeGUID()
+                    ? &invite
+                    : GetEventInviteForPlayer(calendarEvent.GetEventId(), member->GetGUID());
+                if (memberInvite)
+                {
+                    WorldPacket data = buildAlert(memberInvite->GetInviteId(), memberInvite->GetStatus(),
+                        memberInvite->GetRank(), calendarEvent.GetCreatorGUID());
+                    member->SendDirectMessage(&data);
+                }
+                else
+                    member->SendDirectMessage(&unsignedData);
+            };
+            guild->BroadcastWorker(sendToMember);
+        }
+    }
     else if (Player* player = ObjectAccessor::FindConnectedPlayer(invite.GetInviteeGUID()))
+    {
+        WorldPacket data = buildAlert(invite.GetInviteId(), invite.GetStatus(), invite.GetRank(),
+            invite.GetSenderGUID());
         player->SendDirectMessage(&data);
+    }
 }
 
 void CalendarMgr::SendCalendarEvent(ObjectGuid guid, CalendarEvent const& calendarEvent, CalendarSendEventType sendType)
@@ -637,7 +891,7 @@ void CalendarMgr::SendCalendarEvent(ObjectGuid guid, CalendarEvent const& calend
         data << uint8(inviteeLevel);
         data << uint8(calendarInvite->GetStatus());
         data << uint8(calendarInvite->GetRank());
-        data << uint8(calendarEvent.IsGuildEvent() && calendarEvent.GetGuildId() == inviteeGuildId);
+        data << uint8(IsEventGuildMember(calendarEvent, inviteeGuildId));
         data << uint64(calendarInvite->GetInviteId());
         data.AppendPackedTime(calendarInvite->GetStatusTime());
         data << calendarInvite->GetText();
@@ -705,6 +959,6 @@ void CalendarMgr::SendPacketToAllEventRelatives(WorldPacket packet, CalendarEven
     CalendarInviteStore invites = _invites[calendarEvent.GetEventId()];
     for (CalendarInviteStore::iterator itr = invites.begin(); itr != invites.end(); ++itr)
         if (Player* player = ObjectAccessor::FindConnectedPlayer((*itr)->GetInviteeGUID()))
-            if (!calendarEvent.IsGuildEvent() || player->GetGuildId() != calendarEvent.GetGuildId())
+            if (!IsEventGuildMember(calendarEvent, player->GetGuildId()))
                 player->SendDirectMessage(&packet);
 }

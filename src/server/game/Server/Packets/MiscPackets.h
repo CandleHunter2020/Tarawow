@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -21,6 +21,7 @@
 #include "ObjectGuid.h"
 #include "Packet.h"
 #include "Weather.h"
+#include <string>
 
 enum WeatherState : uint32;
 
@@ -28,6 +29,12 @@ namespace WorldPackets
 {
     namespace Misc
     {
+        enum ComplainResultType : uint8
+        {
+            COMPLAIN_RESULT_CHAT     = 0x00,
+            COMPLAIN_RESULT_CALENDAR = 0x0C
+        };
+
         class AC_GAME_API Weather final : public ServerPacket
         {
         public:
@@ -93,6 +100,29 @@ namespace WorldPackets
             uint32 SoundKitID = 0;
         };
 
+        class MinimapPingClient final : public ClientPacket
+        {
+        public:
+            MinimapPingClient(WorldPacket&& packet) : ClientPacket(MSG_MINIMAP_PING, std::move(packet)) {}
+
+            void Read() override;
+
+            float MapX = 0.0f; // Raw position coordinates
+            float MapY = 0.0f;
+        };
+
+        class MinimapPing final : public ServerPacket
+        {
+        public:
+            MinimapPing() : ServerPacket(MSG_MINIMAP_PING, 8 + 4 + 4) { }
+
+            WorldPacket const* Write() override;
+
+            ObjectGuid SourceGuid;
+            float MapX = 0.0f;
+            float MapY = 0.0f;
+        };
+
         class RandomRollClient final : public ClientPacket
         {
         public:
@@ -115,6 +145,22 @@ namespace WorldPackets
             uint32 Max = 0;
             uint32 Result = 0;
             ObjectGuid Roller;
+        };
+
+        class WorldTeleport final : public ClientPacket
+        {
+        public:
+            WorldTeleport(WorldPacket&& packet) : ClientPacket(CMSG_WORLD_TELEPORT, std::move(packet)) { }
+
+            void Read() override;
+
+            uint32 Time = 0;          // client time in milliseconds
+            uint32 MapID = 0;
+            ObjectGuid TransportGuid; // the client's worldport command always sends 0
+            float PositionX = 0.0f;
+            float PositionY = 0.0f;
+            float PositionZ = 0.0f;
+            float Orientation = 0.0f; // radians
         };
 
         class StartMirrorTimer final : public ServerPacket
@@ -186,6 +232,66 @@ namespace WorldPackets
             WorldPacket const* Write() override;
 
             uint32 Time = 0;
+        };
+
+        class Complain final : public ClientPacket
+        {
+        public:
+            Complain(WorldPacket&& packet) : ClientPacket(CMSG_COMPLAIN, std::move(packet)) {}
+
+            void Read() override;
+
+            uint8 SpamType              = 0; // 0 - mail, 1 - chat
+            ObjectGuid SpammerGuid;
+            uint32 Unk1                 = 0;
+            uint32 MailIdOrMessageType  = 0;
+            uint32 ChannelId            = 0;
+            uint32 SecondsSinceMessage  = 0;
+            std::string Description     = "";
+        };
+
+        class ComplainResult final : public ServerPacket
+        {
+        public:
+            ComplainResult() : ServerPacket(SMSG_COMPLAIN_RESULT, 1 + 1) {}
+
+            WorldPacket const* Write() override;
+
+            uint8 Status = 0; // 1 turns the client's complaint system off
+            // COMPLAIN_RESULT_CALENDAR is shown in the calendar and clears its pending action
+            uint8 Result = COMPLAIN_RESULT_CHAT;
+        };
+
+        class PlayTimeWarning final : public ServerPacket
+        {
+        public:
+            PlayTimeWarning() : ServerPacket(SMSG_PLAY_TIME_WARNING, 4 + 4) {}
+
+            WorldPacket const* Write() override;
+
+            uint32 Flag = 0; // PlayTimeFlag mask, set by WorldSession::SendPlayTimeWarning
+            int32 PlayTimeRemaining = 0;
+        };
+
+        class PlayerSkinned final : public ServerPacket
+        {
+        public:
+            PlayerSkinned() : ServerPacket(SMSG_PLAYER_SKINNED, 1) { }
+
+            WorldPacket const* Write() override;
+
+            bool FreeSpirit = false; // The spirit was still in the body and got released
+        };
+
+        class DefenseMessage final : public ServerPacket
+        {
+        public:
+            DefenseMessage() : ServerPacket(SMSG_DEFENSE_MESSAGE, 4 + 4 + 64) {}
+
+            WorldPacket const* Write() override;
+
+            uint32 ZoneID = 0;
+            std::string MessageText;
         };
     }
 }

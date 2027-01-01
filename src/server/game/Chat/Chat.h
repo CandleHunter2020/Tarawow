@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -19,13 +19,17 @@
 #define AZEROTHCORE_CHAT_H
 
 #include "ChatCommand.h"
-#include "Player.h"
+#include "ObjectGuid.h"
 #include "SharedDefines.h"
+#include "StringFormat.h"
 #include "WorldSession.h"
-#include <vector>
+#include <functional>
+#include <string>
+#include <string_view>
 
 class ChatHandler;
 class Creature;
+class GameObject;
 class Group;
 class Player;
 class Unit;
@@ -50,6 +54,10 @@ public:
 
     static char* LineFromMessage(char*& pos) { char* start = strtok(pos, "\n"); pos = nullptr; return start; }
 
+    // Trims an incomplete trailing UTF-8 sequence (1-3 bytes) if the preceding text is valid UTF-8.
+    // Returns false without modifying str if str contains any other invalid UTF-8.
+    static bool TrimTrailingIncompleteUtf8(std::string& str);
+
     void SendNotification(std::string_view str);
     template<typename... Args>
     void SendNotification(uint32 strId, Args&&... args)
@@ -71,7 +79,7 @@ public:
         // GMText should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendGMText(Acore::StringFormat(GetAcoreString(strId), std::forward<Args>(args)...));
             });
     }
@@ -81,7 +89,7 @@ public:
         // GMText should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendGMText(Acore::StringFormat(fmt, std::forward<Args>(args)...));
             });
     }
@@ -93,7 +101,7 @@ public:
         // WorldText should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendWorldText(Acore::StringFormat(GetAcoreString(strId), std::forward<Args>(args)...));
             });
     }
@@ -103,7 +111,7 @@ public:
         // WorldText should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendWorldText(Acore::StringFormat(fmt, std::forward<Args>(args)...));
             });
     }
@@ -115,7 +123,7 @@ public:
         // WorldTextOptional should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendWorldTextOptional(Acore::StringFormat(GetAcoreString(strId), std::forward<Args>(args)...), flag);
             });
     }
@@ -125,13 +133,13 @@ public:
         // WorldTextOptional should be sent to all sessions
         DoForAllValidSessions([&](Player* player)
             {
-                m_session = player->GetSession();
+                UseSessionOf(player);
                 SendWorldTextOptional(Acore::StringFormat(fmt, std::forward<Args>(args)...), flag);
             });
     }
 
     // function with different implementation for chat/console
-    virtual char const* GetAcoreString(uint32 entry) const;
+    virtual std::string GetAcoreString(uint32 entry) const;
     virtual void SendSysMessage(std::string_view str, bool escapeCharacters = false);
 
     void SendSysMessage(uint32 entry);
@@ -157,7 +165,7 @@ public:
         return Acore::StringFormat(GetAcoreString(entry), std::forward<Args>(args)...);
     }
 
-    std::string const* GetModuleString(std::string module, uint32 id) const;
+    virtual std::string const* GetModuleString(std::string module, uint32 id) const;
 
     template<typename... Args>
     void PSendModuleSysMessage(std::string module, uint32 id, Args&&... args)
@@ -192,7 +200,7 @@ public:
     bool _ParseCommands(std::string_view text);
     virtual bool ParseCommands(std::string_view text);
 
-    void SendGlobalSysMessage(const char* str);
+    void SendGlobalSysMessage(char const* str);
 
     // function with different implementation for chat/console
     virtual bool IsHumanReadable() const { return true; }
@@ -204,7 +212,7 @@ public:
     bool HasLowerSecurity(Player* target, ObjectGuid guid = ObjectGuid::Empty, bool strong = false);
     bool HasLowerSecurityAccount(WorldSession* target, uint32 account, bool strong = false);
 
-    void SendGlobalGMSysMessage(const char* str);
+    void SendGlobalGMSysMessage(char const* str);
     Player* getSelectedPlayer() const;
     Creature* getSelectedCreature() const;
     Unit* getSelectedUnit() const;
@@ -224,7 +232,7 @@ public:
 
     uint32    extractSpellIdFromLink(char* text);
     ObjectGuid::LowType extractLowGuidFromLink(char* text, HighGuid& guidHigh);
-    bool GetPlayerGroupAndGUIDByName(const char* cname, Player*& player, Group*& group, ObjectGuid& guid, bool offline = false);
+    bool GetPlayerGroupAndGUIDByName(char const* cname, Player*& player, Group*& group, ObjectGuid& guid, bool offline = false);
     std::string extractPlayerNameFromLink(char* text);
     // select by arg (name/link) or in-game selection online/offline player
     bool extractPlayerTarget(char* args, Player** player, ObjectGuid* player_guid = nullptr, std::string* player_name = nullptr);
@@ -242,10 +250,13 @@ public:
     Player* GetPlayer() const;
     WorldSession* GetSession() { return m_session; }
     bool IsAvailable(uint32 securityLevel) const;
+    bool HasPermission(uint32 permissionId) const;
 protected:
     explicit ChatHandler() : m_session(nullptr), sentErrorMessage(false) {}      // for CLI subclass
 
 private:
+    void UseSessionOf(Player const* player);
+
     WorldSession* m_session;                           // != nullptr for chat command call and nullptr for CLI command
 
     // common global flag
@@ -259,7 +270,8 @@ public:
     explicit CliHandler(void* callbackArg, Print* zprint) : m_callbackArg(callbackArg), m_print(zprint) { }
 
     // overwrite functions
-    char const* GetAcoreString(uint32 entry) const override;
+    std::string GetAcoreString(uint32 entry) const override;
+    std::string const* GetModuleString(std::string module, uint32 id) const override;
     void SendSysMessage(std::string_view, bool escapeCharacters) override;
     bool ParseCommands(std::string_view str) override;
     std::string GetNameLink() const override;

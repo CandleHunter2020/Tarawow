@@ -1,14 +1,14 @@
 /*
  * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Affero General Public License as published by the
- * Free Software Foundation; either version 3 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License along
@@ -18,20 +18,20 @@
 #ifndef NetworkThread_h__
 #define NetworkThread_h__
 
-#include "DeadlineTimer.h"
 #include "Define.h"
 #include "Errors.h"
 #include "IoContext.h"
 #include "Log.h"
 #include "Socket.h"
-#include "Timer.h"
+#include <algorithm>
 #include <atomic>
 #include <boost/asio/ip/tcp.hpp>
-#include <chrono>
+#include <boost/asio/steady_timer.hpp>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 using boost::asio::ip::tcp;
 
@@ -90,27 +90,34 @@ public:
 
         ++_connections;
         _newSockets.emplace_back(sock);
+        _hasNewSockets.store(true, std::memory_order_release);
         SocketAdded(sock);
     }
 
-    tcp::socket* GetSocketForAccept() { return &_acceptSocket; }
+    IoContextTcpSocket* GetSocketForAccept() { return &_acceptSocket; }
 
     void EnableProxyProtocol() { _proxyHeaderReadingEnabled = true; }
 
 protected:
-    virtual void SocketAdded(std::shared_ptr<SocketType> /*sock*/) { }
-    virtual void SocketRemoved(std::shared_ptr<SocketType> /*sock*/) { }
+    virtual void SocketAdded(std::shared_ptr<SocketType> const& /*sock*/) { }
+    virtual void SocketRemoved(std::shared_ptr<SocketType> const& /*sock*/) { }
 
     void AddNewSockets()
     {
+        if (!_hasNewSockets.load(std::memory_order_acquire))
+            return;
+
         std::lock_guard<std::mutex> lock(_newSocketsLock);
 
         if (_newSockets.empty())
+        {
+            _hasNewSockets.store(false, std::memory_order_release);
             return;
+        }
 
         if (!_proxyHeaderReadingEnabled)
         {
-            for (std::shared_ptr<SocketType> sock : _newSockets)
+            for (std::shared_ptr<SocketType>& sock : _newSockets)
             {
                 if (!sock->IsOpen())
                 {
@@ -119,26 +126,29 @@ protected:
                     continue;
                 }
 
-                _sockets.emplace_back(sock);
+                _sockets.emplace_back(std::move(sock));
 
-                sock->Start();
+                _sockets.back()->Start();
             }
 
             _newSockets.clear();
+            _hasNewSockets.store(false, std::memory_order_release);
         }
         else
         {
             HandleNewSocketsProxyReadingOnConnect();
+            if (_newSockets.empty())
+                _hasNewSockets.store(false, std::memory_order_release);
         }
     }
 
     void HandleNewSocketsProxyReadingOnConnect()
     {
         std::size_t index = 0;
-        std::vector<int> newSocketsToRemoveIndexes;
+        std::vector<std::size_t> newSocketsToRemoveIndexes;
         for (auto sock_iter = _newSockets.begin(); sock_iter != _newSockets.end(); ++sock_iter, ++index)
         {
-            std::shared_ptr<SocketType> sock = *sock_iter;
+            std::shared_ptr<SocketType>& sock = *sock_iter;
 
             if (!sock->IsOpen())
             {
@@ -150,7 +160,18 @@ protected:
 
             const auto proxyHeaderReadingState = sock->GetProxyHeaderReadingState();
             if (proxyHeaderReadingState == PROXY_HEADER_READING_STATE_STARTED)
+            {
+                if (sock->IsPreAuthTimedOut())
+                {
+                    sock->CloseSocket();
+                    sock->Cancel();
+                    newSocketsToRemoveIndexes.emplace_back(index);
+                    SocketRemoved(sock);
+                    --_connections;
+                }
+
                 continue;
+            }
 
             switch (proxyHeaderReadingState) {
                 case PROXY_HEADER_READING_STATE_NOT_STARTED:
@@ -159,9 +180,9 @@ protected:
 
                 case PROXY_HEADER_READING_STATE_FINISHED:
                     newSocketsToRemoveIndexes.emplace_back(index);
-                    _sockets.emplace_back(sock);
+                    _sockets.emplace_back(std::move(sock));
 
-                    sock->Start();
+                    _sockets.back()->Start();
 
                     break;
 
@@ -181,7 +202,7 @@ protected:
     {
         LOG_DEBUG("misc", "Network Thread Starting");
 
-        _updateTimer.expires_from_now(boost::posix_time::milliseconds(1));
+        _updateTimer.expires_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
         _updateTimer.async_wait([this](boost::system::error_code const&) { Update(); });
         _ioContext.run();
 
@@ -195,12 +216,12 @@ protected:
         if (_stopped)
             return;
 
-        _updateTimer.expires_from_now(boost::posix_time::milliseconds(1));
+        _updateTimer.expires_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
         _updateTimer.async_wait([this](boost::system::error_code const&) { Update(); });
 
         AddNewSockets();
 
-        _sockets.erase(std::remove_if(_sockets.begin(), _sockets.end(), [this](std::shared_ptr<SocketType> sock)
+        _sockets.erase(std::remove_if(_sockets.begin(), _sockets.end(), [this](std::shared_ptr<SocketType> const& sock)
         {
             if (!sock->Update())
             {
@@ -229,10 +250,11 @@ private:
 
     std::mutex _newSocketsLock;
     SocketContainer _newSockets;
+    std::atomic<bool> _hasNewSockets{};
 
     Acore::Asio::IoContext _ioContext;
-    tcp::socket _acceptSocket;
-    Acore::Asio::DeadlineTimer _updateTimer;
+    IoContextTcpSocket _acceptSocket;
+    boost::asio::steady_timer _updateTimer;
 
     bool _proxyHeaderReadingEnabled;
 };
